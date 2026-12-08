@@ -1,0 +1,79 @@
+{
+  "name": "dsh-yache-pet",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Desktop voice-chain companion for DeepSeek Harness: wake word + SenseVoice STT + Qwen3-TTS voice cloning, driven by the live DSH session, with an autonomous behavior engine and a reusable BigFish art/action layer.",
+  "author": "LuuMoss",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LuuMoss/dsh-yache-pet.git"
+  },
+  "icon": "icon.svg",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
+    "./settings": "./src/settings.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/",
+    "runtime/",
+    "engine/",
+    "vendor/",
+    "assets/",
+    "prompts/",
+    "docs/",
+    "locale/*.json",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "ASSET_LICENSE.md",
+    "!*.bak",
+    "!*.bak-*",
+    "!**/*.log",
+    "!**/__pycache__/**",
+    "!*.pyc"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.4",
+    "@deepseek-ai/dsh-llm": "^0.2.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.18.4",
+    "react": "^18.2.0",
+    "@deepseek-ai/dsh-experimental-speech-to-text": ">=0.2.2-rc.5",
+    "@deepseek-ai/dsh-experimental-speech-to-text-sensevoice": ">=0.2.2-rc.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-experimental-speech-to-text": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-experimental-speech-to-text-sensevoice": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "desktop-pet",
+    "voice-chain",
+    "tts",
+    "stt",
+    "wake-word",
+    "agent-companion"
+  ],
+  "license": "MIT"
+}

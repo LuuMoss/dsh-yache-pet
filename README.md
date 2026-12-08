@@ -1,0 +1,95 @@
+# 助手 · 语音链路桌宠（dsh-yache-pet）
+
+> 检查更新：DSH 设置 → 插件「雅澈语音桌宠」→ 关于 → 检查更新。
+
+> 常驻桌面的语音链路桌宠：唤醒词 + 本地 SenseVoice 听 + Qwen3-TTS 克隆嘴，
+> 接当前 DSH 会话当大脑；带自主行为引擎（无聊、撒娇、抱怨）与可复用的大肥鱼美术/动作层。
+
+这是 `yache-local-voice`（Hermes 端语音链路插件）的 **DSH 版**。核心语音链路**全本地**，
+余额等联网功能做成可选开关——本地用户自动空转，联网用户照常可用。
+
+## 它是什么
+
+```
+你说话 ──▶ 唤醒词(SenseVoice 转写判词) ──▶ 听(SenseVoice STT) ──▶ 转写自动进框 ──▶ DSH 会话大脑
+                                                                          │
+你看到的回复正文 ◀── 打字机气泡 ◀── 念正文(Qwen3-TTS 克隆) ◀──────────────┘
+```
+
+桌宠是**当前 DSH 会话的语音前端**：语音和文字是同一份记录——转写进框就是 agent 看到的消息，
+框里的回复就是桌宠念出来的那段。
+
+## 三条输出通道
+
+| 场景 | 出口 | 出声 |
+|---|---|---|
+| ① 对话回复 | 念回复正文 | 是 |
+| ② 主动搭话 | 打字机气泡 + 同步念读 | 是 |
+| ③ 心里想（自言自语） | 只打字机气泡 | 否（静音） |
+
+护栏（勿扰时段 / 限频 / 不打断干活）只卡「出声」那两条。
+
+## 安装
+
+要求：**Windows** + 已安装 **DeepSeek Harness（DSH）桌面端**。纯 CPU 就能出声（N 卡可选装 GPU 加速包提速）。
+
+1. 到本仓 [Releases](releases) 下载 `dsh-yache-pet-v0.1.0.zip`（约 168 MiB，含全部美术）
+2. 解压到 `C:\Users\<你>\.dsh\plugins\`，得到 `…\.dsh\plugins\dsh-yache-pet\` 文件夹（zip 里自带这层目录，直接整层解出）
+3. 重启 DSH，设置 → 插件里启用「雅澈语音桌宠」
+4. 设置 → 插件 → 雅澈语音桌宠 → **语音**卡里的「引擎」一键安装：
+   - **Python 环境**（自带 embed，约 13 MB + 依赖，全程进度条，无需自己装 python/pip）
+   - **TTS/STT 模型**（按需下载，带进度条）
+   - **GPU 加速包**（可选，N 卡提速；CPU 模式不需要，随时可装可卸）
+5. 设好**唤醒词**（默认「助手」，可改成任何两三个字，留空=不听唤），说唤醒词就能开始对话
+
+> 装过 Hermes 端 `yache-local-voice` 的用户可「一键导入 Hermes 音色/引擎」，复用现成 venv+模型，零下载。
+
+## 使用
+
+- **唤醒开麦**：说「雅澈」（或你设的词）她应答后进入 8 秒连续对话窗，说完停顿自动送出
+- **不用嘴也行**：桌宠可拖拽/抛掷、点她打字、右键菜单调状态；网页端与小窗端二选一
+- **听和说全本地**：转写文本会作为消息进入当前 DSH 会话（可见、可改、可撤回）；回复正文由本地 Qwen3-TTS 念出
+- **她会主动**：行为引擎随时间演化无聊/精力/心情/好感，闲下来会主动搭话，有勿扰时段与限频护栏
+- **余额播报（可选）**：填了 DeepSeek API Key 才生效，没填自动安静跳过
+
+<details>
+<summary>开发者：从源码跑</summary>
+
+```bash
+npm install   # cosmokit / schemastery
+# 再用 plugin_manager 安装本目录（target = 本目录绝对路径）
+```
+
+</details>
+
+## 目录结构
+
+```
+dsh-yache-pet/
+├── package.json          # bundle 清单：dsh.bundle.patch + dsh.client
+├── cordis.patch.yml      # 注入 row + 全部配置开关
+├── icon.svg              # 插件图标
+├── locale/{zh,en}.json   # 显示元数据（meta.title/description/detail）
+├── docs/
+│   └── DETAIL.md         # 插件详情页正文
+├── prompts/
+│   └── 助手人设-LangGPT.md # LangGPT 结构化格式的助手人设提示词
+├── src/
+│   ├── index.js          # host：注册服务 / 会话事件→TTS / 行为引擎 tick
+│   ├── client.js         # client：麦克风 / 自动发送 / 桌宠渲染 + 气泡
+│   └── settings.js       # Config schema（音色 / 唤醒词 / 音量 / 余额…）
+├── runtime/desktop/      # 独立小窗：Electron 主进程 + pet.js 渲染端
+├── engine/               # dsh_worker.py：TTS/STT 引擎 worker（CPU 包内置）
+└── assets/
+    ├── README.md         # 美术/动作层来源（大肥鱼，MIT）
+    └── pet/              # 帧美术 46 动作 + actions.json（见 assets/README.md）
+```
+
+## 文档
+
+- 插件详情：[docs/DETAIL.md](docs/DETAIL.md)
+- 美术授权：[ASSET_LICENSE.md](ASSET_LICENSE.md)
+
+## 许可
+
+代码 MIT。帧美术与动作清单复用自社区「大肥鱼」桌宠（MIT，随包），详见 [ASSET_LICENSE.md](ASSET_LICENSE.md)。

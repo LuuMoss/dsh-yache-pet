@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to **dsh-yache-pet** are documented here.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
+
+## [0.1.0] — 2026-12-07 (pre-release, not yet published)
+
+First public-ready release: a local voice desktop pet ("Yache") for DeepSeek Harness.
+
+### Added
+- **Full local voice loop**: wake word → SenseVoice transcription (DSH built-in, no extra model) → current session agent → cloned-voice TTS (Qwen3-TTS via `engine/dsh_worker.py`, zero-disk PCM streaming).
+- **Wake word fully user-defined**: free-text wake word (no link to the persona name), optional homophone variants, blur/Enter commit, blank = wake off. SenseVoice transcription word matching — no separate KWS runtime.
+- **Desktop pet**: 45 frame-art action directories (10,202 webp frames) reused from [PC2005-cloud/dsh-pet](https://github.com/PC2005-cloud/dsh-pet) (MIT), 46 action labels, weighted idle, click zones.
+- **Behavior engine**: motivation variables (boredom / energy / mood / affection) evolve over time; she acts and speaks on her own — typewriter bubble (silent) or bubble + spoken line.
+- **Three output channels + guards**: bubble, speech, session text; do-not-disturb windows, rate limits, LLM ad-lib lines off by default with an hourly budget.
+- **Standalone Electron mini window** (`runtime/desktop/`): drag, fling with screen bounce, position persistence; runs beside the web page.
+- **Two-level right-click menus** (four modules) in both web page and mini window, sharing the same settings store as the settings page.
+- **Settings page**: six cards (pet look / desktop look / voice with four sub-tabs / behavior engine / extensions / about), 100-key whitelist, mutual-exclusion and conditional hiding.
+- **Extensions**: weather broadcast (city + interval), DeepSeek balance broadcast (reads `DEEPSEEK_API_KEY`, off by default, low-balance reminder), sub-agent message guard.
+- **One-click install wizard**: embedded Python + pip bootstrap, Qwen3-TTS GGUF model download (huggingface.co with hf-mirror fallback), optional CUDA accelerator pack (GitHub release + CN proxies), progress + resume + SHA/byte pinning.
+- `DSH_YACHE_DEBUG=1` debug-log master switch: release builds write zero log files by default.
+
+### Notes
+- Requires Windows + DeepSeek Harness desktop; GPU acceleration optional (NVIDIA, CUDA 12).
+- Wake word no longer falls back to the persona name; blank wake word means she stays silent-until-typed.

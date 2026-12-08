@@ -1,0 +1,806 @@
+# -*- coding: utf-8 -*-
+"""dsh_worker.py — 雅澈桌宠 DSH 版 TTS 引擎 worker（DSH 原生重写，非 Hermes worker.py 搬运）。
+
+一条链路：文本 → 归一化 → 逐句切分 → GGML 克隆合成 → 流式 PCM 出 stdout。
+零落盘（全程内存）、每请求释放显存（把 VRAM 还给聊天主模型）、闲置看门狗自动退。
+
+跟 Hermes worker.py 的关系：切句/守门/闸门的**经验**全部继承（时间密集切句 11-20、
+复读循环守门、质量闸门、显存闸门 3800MiB、nvidia-smi CREATE_NO_WINDOW 坑），
+但代码按 DSH 环境重构：单文件、只依赖 stdlib+numpy+vendor 的 faster_qwen3_tts，
+不 import 任何 Hermes 模块（paths/yache_voice/i18n/hermes_constants 都不要了），
+一切路径靠环境变量喂：
+
+  QWEN3_TTS_BASE_DIR     模型根（<base>\models\*.gguf；venv 形态还认 <base>\.venv）
+  QWEN3_TTS_SITE_PACKAGES 引擎依赖 site-packages（缺省按 base\.venv 推）
+  QWEN3_TTS_DLL_DIR      qwen.dll 所在目录（缺省 site-packages\qwentts_cpp\lib，再回落 vendor）
+  QWEN3_TTS_VENDOR       插件自带 vendor 目录（faster_qwen3_tts + qwentts_cpp CPU dll）
+  QWEN3_TTS_REGISTRY     音色库 registry.json 路径
+  VA_VOICE_JSON          本次音色 spec（kind/variant/voice/ref_audio/ref_text/quant/device）
+  QWEN3_TTS_TEMPERATURE  采样温度（默认 0.3）
+  VA_TTS_BACKEND         cuda|cpu 强制覆盖显存闸门；VA_TTS_MIN_FREE_MIB 调闸门（默认 3800）
+
+协议（换行分隔 JSON，跟 DSH host index.js 一对）：
+  --server:  stdout "READY" → stdin {"text","id"} →
+             stdout {"type":"pcm","id","sample_rate","data":"<b64 int16>"}（逐句一条，到达序=播放序）
+             + {"type":"done","id"}；错 {"type":"error","id","msg"}
+  --preview: stdin 一行 {"text"} → stdout 一行 {"ok":true,"wav_b64",...} 或 {"ok":false,"error"}
+"""
+import base64
+import gc
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import wave
+
+TEMPERATURE = float(os.environ.get("QWEN3_TTS_TEMPERATURE", "0.3"))
+BASE_DIR = os.environ.get("QWEN3_TTS_BASE_DIR", "").strip()
+IDLE_TIMEOUT = float(os.environ.get("QWEN3_TTS_IDLE_TIMEOUT", "300"))
+# 会话常驻：连发念读时模型常驻不重载，静默超过此秒数才释放显存（对齐 Hermes tts.py _SESSION_TIMEOUT=15s）。
+# 治「每句重载模型」：聊天连发时 DSH 不再每念一句都重载+跟 strata 抢显存（主人 m03167/m03168）。
+SESSION_TIMEOUT = float(os.environ.get("QWEN3_TTS_SESSION_TIMEOUT", "15"))
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+
+def _log(msg):
+    print("[dsh-tts] " + msg, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# 环境解析：site-packages / dll 目录 / vendor 回落（全 env 驱动，无 paths.py）
+# ---------------------------------------------------------------------------
+
+def _site_packages():
+    sp = os.environ.get("QWEN3_TTS_SITE_PACKAGES", "").strip()
+    if sp:
+        return sp
+    if BASE_DIR:
+        win = os.name == "nt"
+        cand = os.path.join(BASE_DIR, ".venv", "Lib" if win else "lib", "site-packages")
+        if os.path.isdir(cand):
+            return cand
+    return ""
+
+
+def _dll_dir():
+    d = os.environ.get("QWEN3_TTS_DLL_DIR", "").strip()
+    if d:
+        return d
+    sp = _site_packages()
+    if sp:
+        cand = os.path.join(sp, "qwentts_cpp", "lib")
+        if os.path.isfile(os.path.join(cand, "qwen.dll")):
+            return cand
+    vend = os.environ.get("QWEN3_TTS_VENDOR", "").strip()
+    if vend:
+        return os.path.join(vend, "qwentts_cpp", "lib")
+    return sp
+
+
+def _bootstrap_path():
+    """把引擎依赖塞进 sys.path：site-packages 优先，vendor 兜底（embed python 里 vendor 就是包仓库）。"""
+    for p in (_site_packages(), os.environ.get("QWEN3_TTS_VENDOR", "").strip()):
+        if p and os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+
+
+# ---------------------------------------------------------------------------
+# 文本归一化（Hermes 实战经验原样继承：CJK 邻接门、英文时间拼词、孤代理剥离）
+# ---------------------------------------------------------------------------
+
+_CN_DIGITS = "零一二三四五六七八九"
+
+
+def _int_to_cn(n):
+    if n == 0: return "零"
+    if n < 10: return _CN_DIGITS[n]
+    if n < 20: return "十" + (_CN_DIGITS[n % 10] if n % 10 else "")
+    if n < 100: return _CN_DIGITS[n // 10] + "十" + (_CN_DIGITS[n % 10] if n % 10 else "")
+    if n < 1000:
+        s = _CN_DIGITS[n // 100] + "百"
+        rem = n % 100
+        if rem == 0: return s
+        if rem < 10: return s + "零" + _CN_DIGITS[rem]
+        return s + _int_to_cn(rem)
+    if n < 10000: return _CN_DIGITS[n // 1000] + "千" + (_int_to_cn(n % 1000) if n % 1000 else "")
+    if n < 100000000:
+        wan = n // 10000
+        return _CN_DIGITS[wan // 1000] + "千" + _int_to_cn(wan % 1000) + "万" + (_int_to_cn(n % 10000) if n % 10000 else "") if wan >= 1000 else _int_to_cn(wan) + "万" + (_int_to_cn(n % 10000) if n % 10000 else "")
+    return _int_to_cn(n // 100000000) + "亿" + _int_to_cn(n % 100000000)
+
+
+def _per_digit(s):
+    return "".join(_CN_DIGITS[int(c)] for c in s)
+
+
+_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _cjk_adjacent(text, start, end):
+    left = text[:start].rstrip()
+    right = text[end:].lstrip()
+    return bool((left and _CJK_RE.match(left[-1])) or (right and _CJK_RE.match(right[0])))
+
+
+def normalize_numbers(text):
+    def repl(m):
+        if not _cjk_adjacent(text, m.start(), m.end()):
+            return m.group(0)  # 拉丁语境：模型自己会念英文数字，别注入汉字
+        tok = m.group(0)
+        if "." in tok:
+            int_part, dec_part = tok.split(".", 1)
+            return _int_to_cn(int(int_part)) + "点" + _per_digit(dec_part)
+        n = int(tok)
+        digits = tok.lstrip("0") or "0"
+        if 1900 <= n <= 2099 and len(digits) == 4: return _per_digit(digits)
+        if re.fullmatch(r"[1-9]0{4,}", digits): return _int_to_cn(n)
+        if len(digits) >= 5: return _per_digit(digits)
+        return _int_to_cn(n)
+    return _NUM_RE.sub(repl, text)
+
+
+_UNIT_MAP = {"ms": "毫秒", "min": "分钟", "s": "秒", "h": "小时"}
+_UNIT_RE = re.compile(r"(\d+)(ms|min|s|h)(?![a-zA-Z])")
+
+
+def normalize_units(text):
+    def repl(m):
+        if not _cjk_adjacent(text, m.start(), m.end()):
+            return m.group(0)
+        return m.group(1) + _UNIT_MAP[m.group(2)]
+    return _UNIT_RE.sub(repl, text)
+
+
+_TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b(?::(\d{2})\b)?")
+
+
+def _hour_cn(h):
+    if h < 10: return _CN_DIGITS[h]
+    if h < 20: return "十" + (_CN_DIGITS[h % 10] if h % 10 else "")
+    return _CN_DIGITS[h // 10] + "十" + (_CN_DIGITS[h % 10] if h % 10 else "")
+
+
+_EN_ONES = ("zero one two three four five six seven eight nine ten eleven "
+            "twelve thirteen fourteen fifteen sixteen seventeen eighteen "
+            "nineteen").split()
+_EN_TENS = {2: "twenty", 3: "thirty", 4: "forty", 5: "fifty"}
+
+
+def _en_num59(n):
+    if n < 20:
+        return _EN_ONES[n]
+    t, r = divmod(n, 10)
+    return _EN_TENS[t] + ("-" + _EN_ONES[r] if r else "")
+
+
+def _time_en(h, mm, ss):
+    if mm == 0 and ss in (None, 0):
+        return _en_num59(h) + " o'clock"
+    s = _en_num59(h) + (" o " if 0 < mm < 10 else " ") + _en_num59(mm)
+    if ss:
+        s += " " + _en_num59(ss)
+    return s
+
+
+def normalize_times(text):
+    def repl(m):
+        h, mm = int(m.group(1)), int(m.group(2))
+        ss = int(m.group(3)) if m.group(3) else None
+        if not (0 <= h <= 23 and 0 <= mm <= 59) or (ss is not None and not 0 <= ss <= 59):
+            return m.group(0)
+        if not _cjk_adjacent(text, m.start(), m.end()):
+            return _time_en(h, mm, ss)
+        s = _hour_cn(h) + "点"
+        if mm == 0:
+            s += "零分" if ss else "整"
+        else:
+            s += _int_to_cn(mm) + "分"
+        if ss is not None and ss != 0: s += _int_to_cn(ss) + "秒"
+        return s
+    return _TIME_RE.sub(repl, text)
+
+
+_LONE_SURROGATE_RE = re.compile('[\ud800-\udfff]')
+
+
+def normalize_symbols(text):
+    text = _LONE_SURROGATE_RE.sub("", text)  # 孤代理编不成 UTF-8，会在编码步炸
+    text = re.sub(r"—{2,}", "，", text)
+    text = re.sub(r"–{2,}", "，", text)
+    text = re.sub(r"[~～]+", "", text)
+    text = re.sub(r"[/|]+", "，", text)
+    text = re.sub(r"[（(【\[]", "，", text)
+    text = re.sub(r"[）)】\]]", "，", text)
+    text = re.sub(r"[*_`#+>]+", "", text)
+    text = re.sub(r'["""\u2018\u2019\u300c\u300d\u300e\u300f]', "", text)
+    text = re.sub(r"，{2,}", "，", text)
+    text = re.sub(r"^[，\s]+", "", text)
+    return text.strip()
+
+
+def normalize_all(text):
+    return normalize_numbers(normalize_units(normalize_times(normalize_symbols(text))))
+
+
+# ---------------------------------------------------------------------------
+# 切句（时间密集门：两个钟点绝不进同一次生成——1.7B talker 实测会漂）
+# ---------------------------------------------------------------------------
+
+_SENT_RE = re.compile(r'(?<=[。！？；…])\s*|(?<=[.!?\;])(?<!\.[a-z]\.)(?=\s|$)')
+
+_TIMEY_RE = re.compile(
+    r"\d{1,2}[:：]\d{2}"
+    r"|[〇零一二两三四五六七八九十百]{1,4}点"
+    r"|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+    r"thirty|forty|fifty|o'clock|o)\b", re.I)
+
+
+def split_sentences(text):
+    MAX_LEN = 60
+    parts = _SENT_RE.split(text)
+    out = []
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        if len(p) <= MAX_LEN and len(_TIMEY_RE.findall(p)) < 2:
+            out.append(p)
+            continue
+        sub = re.split(r"(?<=[，,、：:;\n])", p)
+        buf = ""
+        for s in sub:
+            if buf and (len(buf) + len(s) > MAX_LEN or
+                        (_TIMEY_RE.search(buf) and _TIMEY_RE.search(s))):
+                out.append(buf)
+                buf = ""
+            buf += s
+        if buf.strip():
+            out.append(buf.strip())
+    return [s for s in out if s.strip()]
+
+
+# ---------------------------------------------------------------------------
+# 显存闸门（nvidia-smi 纯 stdlib；Windows GUI 子进程 CREATE_NO_WINDOW 坑实测保留）
+# ---------------------------------------------------------------------------
+
+def cuda_free_mib():
+    cmd = ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+    err = None
+    for _ in range(2):
+        try:
+            flags = 0x08000000 if os.name == "nt" else 0
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, creationflags=flags)
+            if r.returncode == 0:
+                line = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
+                if line:
+                    return int(line)
+            else:
+                err = (r.stderr or "").strip()[:120] or "exit %s" % r.returncode
+        except FileNotFoundError:
+            return None
+        except Exception as exc:
+            err = str(exc)[:120]
+    if err:
+        _log("nvidia-smi unavailable: " + err)
+    return None
+
+
+def _has_cuda_dlls():
+    d = _dll_dir()
+    return os.path.isfile(os.path.join(d, "ggml-cuda.dll")) and os.path.isfile(os.path.join(d, "cublas64_12.dll"))
+
+
+def resolve_backend(device=None):
+    """auto 档的 backend 判定：没 CUDA dll 一律 CPU（硬闸）；显存 < 闸门也 CPU（静默爬行比诚实 CPU 糟）；
+    VA_TTS_BACKEND 可硬覆盖。3800MiB 闸门 = 1528MiB 模型实测 + 激活 + 余量。
+    11-28 实测教训：闸门只量瞬时空闲，会被「刚释放还没回收」的瞬时值骗到（释放后 0.5s 内测出 2.2G
+    判 CPU）——所以 CPU 判定要过确认期：连续两次、隔 1.5s 都低才落 CPU，一次低一次高按 GPU 走。"""
+    if device == "cpu":
+        return "cpu"
+    if not _has_cuda_dlls():
+        return "cpu"
+    if device == "cuda":
+        return "cuda"
+    forced = os.environ.get("VA_TTS_BACKEND", "").strip().lower()
+    if forced == "cpu":
+        return "cpu"
+    if forced == "cuda":
+        return "cuda"
+    gate = int(os.environ.get("VA_TTS_MIN_FREE_MIB", "3800"))
+    free = cuda_free_mib()
+    if free is None:
+        return "auto"
+    if free >= gate:
+        return "cuda"
+    time.sleep(1.5)
+    free2 = cuda_free_mib()
+    if free2 is None or free2 >= gate:
+        return "cuda"
+    _log("VRAM low twice (%d/%d MiB < %d)，落 CPU" % (free, free2, gate))
+    return "cpu"
+
+
+# ---------------------------------------------------------------------------
+# 模型文件解析（DSH 版按 HF 命名约定扫文件名，不做 GGUF 元数据扫描——下载命名我们自己钉死）
+# ---------------------------------------------------------------------------
+
+_TALKER_RE = re.compile(r"^qwen-talker-(0\.6b|1\.7b)-(base|customvoice|voicedesign)-(Q4_K_M|Q8_0)\.gguf$", re.I)
+_QUANT_PREF = ["Q8_0", "Q4_K_M"]
+
+
+def resolve_files(spec):
+    """(talker, tokenizer, quant)。spec.quant 空 = 按空闲显存自动挑（够闸门 Q8_0，否则 Q4_K_M）。"""
+    mdir = os.path.join(BASE_DIR, "models") if BASE_DIR else ""
+    if not mdir or not os.path.isdir(mdir):
+        raise ValueError("模型目录不存在：%s" % (mdir or "(QWEN3_TTS_BASE_DIR 没设)"))
+    variant = str(spec.get("variant") or "base").lower()
+    want_q = str(spec.get("quant") or "").strip().upper() or None
+    # 主人 m01087/m02174：面板可选「变体·尺寸」，spec.model_size 指定就只认那个尺寸（0.6b/1.7b），空=优先 1.7b。
+    want_size = str(spec.get("model_size") or "").strip().lower() or None
+    found = {}
+    for f in os.listdir(mdir):
+        m = _TALKER_RE.match(f)
+        if m and m.group(2).lower() == variant and (not want_size or m.group(1).lower() == want_size):
+            size, quant = m.group(1).lower(), m.group(3).upper()
+            found.setdefault((size, quant), f)
+    if not found:
+        raise ValueError("模型目录里没有 %s%s 变体的 .gguf（放进 %s 再来）"
+                         % (variant, ("·" + want_size) if want_size else "", mdir))
+    if want_q is None:
+        free = cuda_free_mib()
+        backend = resolve_backend(spec.get("device"))
+        want_q = "Q8_0" if (backend != "cpu" and free and free >= 3800) else ("Q8_0" if backend == "cpu" else "Q4_K_M")
+        # CPU 档 Q8 也不小但 CPU 内存通常够；GPU 档显存不足时挑 Q4 保流畅
+        if backend != "cpu" and free and free < 3800:
+            want_q = "Q4_K_M"
+    for size in ([want_size] if want_size else ("1.7b", "0.6b")):
+        for q in ([want_q] + [x for x in _QUANT_PREF if x != want_q]):
+            f = found.get((size, q))
+            if f:
+                tok = "qwen-tokenizer-12hz-%s.gguf" % q
+                if not os.path.isfile(os.path.join(mdir, tok)):
+                    continue
+                return os.path.join(mdir, f), os.path.join(mdir, tok), q
+    raise ValueError("没有 %s 量化可用的 talker+tokenizer 对（目录里有: %s）"
+                     % (want_q, ", ".join(sorted("%s·%s" % k for k in found))))
+
+
+# ---------------------------------------------------------------------------
+# 音色 spec（VA_VOICE_JSON 优先；裸名字按 QWEN3_TTS_REGISTRY 解析）
+# ---------------------------------------------------------------------------
+
+def load_spec():
+    raw = os.environ.get("VA_VOICE_JSON", "").strip()
+    spec = {}
+    if raw:
+        try:
+            spec = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError("VA_VOICE_JSON 不是合法 JSON: %s" % exc)
+        if not isinstance(spec, dict):
+            raise ValueError("VA_VOICE_JSON 必须是 JSON 对象")
+    kind = str(spec.get("kind") or "clone").lower()
+    spec["kind"] = kind if kind in ("clone", "speaker", "design") else "clone"
+    spec.setdefault("variant", "base")
+    spec.setdefault("quant", None)
+    spec.setdefault("device", None)
+    if spec["kind"] == "clone" and not str(spec.get("ref_audio") or "").strip():
+        reg_path = os.environ.get("QWEN3_TTS_REGISTRY", "").strip()
+        reg = {}
+        if reg_path and os.path.exists(reg_path):
+            try:
+                with open(reg_path, encoding="utf-8") as rf:
+                    reg = json.load(rf)
+            except Exception as exc:
+                raise ValueError("音色库读不动：%s（%s）" % (exc, reg_path))
+        voices = reg.get("voices") if isinstance(reg.get("voices"), dict) else {}
+        vid = str(spec.get("voice") or "").strip() or str(reg.get("default") or "")
+        entry = voices.get(vid)
+        if not isinstance(entry, dict):
+            avail = ", ".join(sorted(voices)) or "（空）"
+            raise ValueError("音色 '%s' 不在库里 — 可用: %s（%s）" % (vid or "(未设)", avail, reg_path or "(registry 未设)"))
+        spec["voice"] = vid
+        spec["ref_audio"] = os.path.expanduser(str(entry.get("ref_audio") or ""))
+        spec["ref_text"] = str(entry.get("ref_text") or "").strip()
+    if spec["kind"] == "clone":
+        ra = str(spec.get("ref_audio") or "")
+        if not ra or not os.path.isfile(ra):
+            raise ValueError("克隆音色参考音频不存在：%s" % (ra or "(未设)"))
+        spec["ref_audio"] = ra
+    return spec
+
+
+# ---------------------------------------------------------------------------
+# 模型装载/释放（懒载、每请求后放显存；换 spec 换载）
+# ---------------------------------------------------------------------------
+
+_model = None
+_model_key = None
+_LAST_BACKEND = None
+_CPU_STICKY = False
+# 常驻模型对应的「逻辑音色」身份与量化：连发时只要音色没换（variant/size/voice/speaker/instruct 不变），
+# 就沿用常驻模型，不因 strata 瞬时吃显存让 resolve_files 改挑 Q4/Q8 而反复重载（主人 m03167/m03168）。
+_model_spec_id = None
+_model_quant = None
+_model_lock = threading.Lock()
+
+
+def get_model(spec):
+    global _model, _model_key, _LAST_BACKEND, _model_spec_id, _model_quant
+    spec_id = (str(spec.get("variant") or "base").lower(), str(spec.get("model_size") or "").lower(),
+               spec.get("voice"), spec.get("speaker"), spec.get("instruct"))
+    with _model_lock:
+        # 会话常驻：音色没换就沿用常驻模型（连其量化/后端一起），strata 瞬时吃显存不再触发 CUDA↔CPU 抖动重载。
+        # 真 OOM 由 gen_with_fallback 置 _CPU_STICKY 后才走下面重判；换音色/尺寸才重载（主人 m03167/m03168）。
+        if _model is not None and not _CPU_STICKY and _model_spec_id == spec_id:
+            return _model, _model_quant
+    talker, tokenizer, quant = resolve_files(spec)
+    backend = "cpu" if _CPU_STICKY else resolve_backend(spec.get("device"))
+    key = (talker, tokenizer, backend)
+    with _model_lock:
+        if _model is not None and _model_key != key:
+            _release_locked()
+        if _model is None:
+            t = time.time()
+            _bootstrap_path()
+            dd = _dll_dir()
+            if os.path.isdir(dd) and hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(dd)
+                except OSError:
+                    pass
+            from faster_qwen3_tts import FasterQwen3TTS
+            if backend == "cpu":
+                os.environ["GGML_BACKEND"] = "CPU"
+            elif backend == "cuda":
+                os.environ["GGML_BACKEND"] = "CUDA0"
+            else:
+                os.environ.pop("GGML_BACKEND", None)
+            _log("backend=%s quant=%s dll=%s" % (backend, quant, dd))
+            _model = FasterQwen3TTS.from_pretrained(
+                os.path.dirname(talker) or ".",
+                backend="ggml",
+                gguf_talker_path=talker,
+                gguf_codec_path=tokenizer,
+                local_files_only=True,
+            )
+            _model_key = key
+            _model_spec_id = spec_id
+            _model_quant = quant
+            _LAST_BACKEND = backend
+            _log("model loaded %.1fs" % (time.time() - t))
+    return _model, quant
+
+
+def _release_locked():
+    global _model, _model_key
+    if _model is None:
+        return
+    t = time.time()
+    try:
+        rt = getattr(_model, "runtime", None)
+        if rt is not None and hasattr(rt, "close"):
+            rt.close()  # C 层 qt_free，显存真还给系统
+    except Exception as e:
+        _log("close warn: %s" % e)
+    _model = None
+    _model_key = None
+    gc.collect()
+    _log("model released %.1fs" % (time.time() - t))
+
+
+def release_model():
+    with _model_lock:
+        _release_locked()
+
+
+# ---------------------------------------------------------------------------
+# 合成（质量闸门 + 复读守门 + GPU 失败 CPU 阶梯，经验全继承）
+# ---------------------------------------------------------------------------
+
+def quality_ok(audio, sr):
+    import numpy as np
+    if len(audio) == 0:
+        return False
+    if len(audio) < sr * 0.05:
+        return False
+    if float(np.mean(np.abs(audio) < 0.005)) > 0.85:
+        return False
+    rms = float(np.sqrt(np.mean(audio ** 2)))
+    if rms < 0.003 or rms > 0.8:
+        return False
+    if float(np.mean(np.abs(audio) > 0.95)) > 0.3:
+        return False
+    return True
+
+
+def trim_leading_silence(audio, sr):
+    import numpy as np
+    if len(audio) > sr * 0.5:
+        rms_win = int(sr * 0.05)
+        rms = np.array([np.abs(audio[i:i + rms_win]).mean() for i in range(0, len(audio) - rms_win, rms_win)])
+        voiced = np.where(rms > 0.005)[0]
+        if len(voiced) > 0:
+            start = int(voiced[0] * rms_win)
+            if start > 0:
+                return audio[start:]
+    return audio
+
+
+def gen_sentence(spec, sent):
+    import numpy as np  # noqa: F401  (engine path warm; keep parity)
+    temp = float(spec.get("temperature") or TEMPERATURE)
+    lang = "Chinese" if _CJK_RE.search(sent) else "English"  # 语言标随句子文字走（11-20 国际化实锤）
+    # DSH 实测教训（11-28 CPU 档）：EOS 漏发时固定 480 token 会一路循环到顶（22 字句吐 38.4s 废话）。
+    # 按句子长度给生成封顶：est*2.2 秒的帧数，最少 48 帧最多 480——EOS 正常时提前停，漏发时截断废话。
+    cap_tokens = int(min(480, max(48, est_speech_seconds(sent) * 12.5 * 2.2)))
+    common = dict(language=lang, temperature=temp, do_sample=True,
+                  top_p=0.85, max_new_tokens=cap_tokens, repetition_penalty=1.05)
+    kind = spec.get("kind")
+    if kind == "speaker":
+        return _model_gen(kind="speaker", sent=sent, spec=spec, common=common)
+    if kind == "design":
+        return _model_gen(kind="design", sent=sent, spec=spec, common=common)
+    ref_text = (spec.get("ref_text") or "").strip() or None
+    M, _ = get_model(spec)
+    result = M.generate_voice_clone(text=sent, ref_audio=spec["ref_audio"], ref_text=ref_text, **common)
+    return result[0][0], result[1]
+
+
+def _model_gen(kind, sent, spec, common):
+    M, _ = get_model(spec)
+    if kind == "speaker":
+        result = M.generate_custom_voice(text=sent, speaker=(spec.get("speaker") or "").strip(), **common)
+    else:
+        result = M.generate_voice_design(text=sent, instruct=(spec.get("instruct") or "").strip(), **common)
+    return result[0][0], result[1]
+
+
+def gen_with_fallback(spec, sent):
+    """GPU 生成失败 → 本进程落 CPU 阶梯（不来回抖）；数据错直接抛。"""
+    global _CPU_STICKY
+    for attempt in (1, 2):
+        try:
+            return gen_sentence(spec, sent)
+        except ValueError:
+            raise
+        except Exception as exc:
+            if attempt == 1 and _LAST_BACKEND and _LAST_BACKEND != "cpu":
+                _CPU_STICKY = True
+                with _model_lock:
+                    _release_locked()
+                _log("GPU 生成失败(%s)，本进程转 CPU 重试" % exc)
+                continue
+            raise
+
+
+def est_speech_seconds(sent):
+    han = sum(1 for ch in sent if "\u4e00" <= ch <= "\u9fff")
+    return max(1.5, han * 0.30 + (len(sent) - han) * 0.07)
+
+
+def gen_guarded(spec, sent):
+    """复读守门：超预算 2 倍+1.5s 判循环，重抽一次取较短者（正常念读永远碰不到，零误杀）。
+    两次都超（EOS 漏发被封顶截断）时裁到预算内——留废话尾巴不如干脆剪掉。"""
+    import numpy as np
+    audio, sr = gen_with_fallback(spec, sent)
+    dur = np.asarray(audio).size / max(sr, 1)
+    cap = est_speech_seconds(sent) * 2.0 + 1.5
+    if dur > cap:
+        _log("loop-guard: %.1fs 超预算 cap %.1fs，重抽: %r" % (dur, cap, sent[:50]))
+        a2, sr2 = gen_with_fallback(spec, sent)
+        if np.asarray(a2).size / max(sr2, 1) < dur:
+            audio, sr = a2, sr2
+        dur = np.asarray(audio).size / max(sr, 1)
+        if dur > cap:
+            keep = int(cap * sr)
+            _log("loop-guard: 重抽仍 %.1fs，裁到 cap %.1fs" % (dur, cap))
+            audio = audio[:keep]
+    return audio, sr
+
+
+def gen_safe(spec, sent):
+    """正式合成：复读守门 + 质量闸门重抽一次 + 掐头静音。server/preview 都走这一个口。"""
+    audio, sr = gen_guarded(spec, sent)
+    audio = trim_leading_silence(audio, sr)
+    if not quality_ok(audio, sr):
+        _log("质量闸门没过，重抽一次: %r" % sent[:50])
+        audio, sr = gen_guarded(spec, sent)
+        audio = trim_leading_silence(audio, sr)
+    return audio, sr
+
+
+# ---------------------------------------------------------------------------
+# --server：常驻流式服务
+# ---------------------------------------------------------------------------
+
+def server_loop():
+    import numpy as np
+    try:
+        import librosa
+    except ModuleNotFoundError:
+        librosa = None  # 0.95x 拉缓是锦上添花，缺了绝不杀链路（11-19 新机审计）
+
+    print("READY", flush=True)  # 模型懒载：READY 快，坏 spec 也只回 error 不杀进程
+
+    last_activity = [time.time()]
+    # 会话常驻定时器（对齐 Hermes）：每请求结束排一个 SESSION_TIMEOUT 秒后释放模型的一次性定时器；
+    # 下一请求进来就取消它（模型留着复用）。定时器只在主线程空闲时触发，绝不在合成中途放显存。
+    _release_timer = [None]
+    _busy = [False]
+
+    def _do_release():
+        if _busy[0]:
+            return  # 还在合成：别放显存，本请求结束时会重新排程
+        release_model()
+
+    def schedule_release():
+        if _release_timer[0] is not None:
+            _release_timer[0].cancel()
+        t = threading.Timer(SESSION_TIMEOUT, _do_release)
+        t.daemon = True
+        t.start()
+        _release_timer[0] = t
+
+    def cancel_release():
+        if _release_timer[0] is not None:
+            _release_timer[0].cancel()
+            _release_timer[0] = None
+
+    def idle_watchdog():
+        while True:
+            time.sleep(10)
+            if time.time() - last_activity[0] > IDLE_TIMEOUT:
+                _log("idle timeout, exiting")
+                os._exit(0)
+
+    threading.Thread(target=idle_watchdog, daemon=True).start()
+
+    for raw_line in sys.stdin.buffer:
+        last_activity[0] = time.time()
+        cancel_release()  # 新请求进来：取消待释放定时器，模型留着复用（连发不重载）
+        try:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError:
+                print(json.dumps({"type": "error", "msg": "bad json"}), flush=True)
+                continue
+            text = normalize_all(req.get("text", ""))
+            req_id = req.get("id", 0)
+            # 主人 m02795 定案：念「主动搭话」这种一句话的场景带 release=1，本请求结束当场退显存，
+            # 不等 SESSION_TIMEOUT 常驻（300 秒常驻是正常回话用的，别混）。
+            release_now = bool(req.get("release"))
+            vram_before = cuda_free_mib()
+            if not text:
+                print(json.dumps({"type": "done", "id": req_id}), flush=True)
+                continue
+            try:
+                spec = load_spec()  # 每请求重读：面板换音色/档位下一句就生效，不用重开 worker
+            except Exception as exc:
+                print(json.dumps({"type": "error", "id": req_id, "msg": str(exc)}), flush=True)
+                continue
+            _busy[0] = True
+            sentences = split_sentences(text) or [text]
+            for si, sent in enumerate(sentences):
+                try:
+                    audio, sr = gen_safe(spec, sent)
+                    if librosa is not None and len(audio) > sr * 0.1:
+                        audio = librosa.effects.time_stretch(audio, rate=0.95)
+                    pcm16 = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
+                    del audio
+                    b64 = base64.b64encode(pcm16.tobytes()).decode("ascii")
+                    del pcm16
+                    print(json.dumps({"type": "pcm", "id": req_id, "sample_rate": int(sr), "data": b64}), flush=True)
+                    del b64
+                except Exception as e:
+                    print(json.dumps({"type": "error", "id": req_id, "msg": str(e)}), flush=True)
+            print(json.dumps({"type": "done", "id": req_id}), flush=True)
+        finally:
+            # 会话常驻（对齐 Hermes）：本请求结束排 SESSION_TIMEOUT 秒定时器，静默到点才释放显存；
+            # 连发时下一句进来会 cancel_release 取消它，模型常驻复用，不再每句重载跟 strata 抢显存。
+            _busy[0] = False
+            # 主人 m02795：带 release=1 的请求（主动搭话）念完当场退，不排常驻定时器；
+            # 主人 m02800 还要真实显存数：合成前后各测一次 nvidia-smi，差值就是这一句的开销。
+            if release_now:
+                release_model()
+                schedule_release()
+            else:
+                schedule_release()
+            try:
+                vram_after = cuda_free_mib()
+                if vram_before is not None and vram_after is not None:
+                    _log("vram %d -> %d MiB (used %d) release=%s"
+                         % (vram_before, vram_after, max(0, vram_before - vram_after),
+                            "now" if release_now else "after %.0fs" % SESSION_TIMEOUT))
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# --preview：一次性试听（草稿 spec 内存出 wav，不落盘）
+# ---------------------------------------------------------------------------
+
+def preview_loop():
+    print("READY", flush=True)
+    raw = sys.stdin.buffer.readline().decode("utf-8", errors="replace")
+    if not raw.strip():
+        print(json.dumps({"ok": False, "error": "stdin 空：没收到 {\"text\"} 请求行"}), flush=True)
+        return
+    try:
+        text = normalize_all((json.loads(raw).get("text") or "").strip())
+        if not text:
+            raise ValueError("empty text")
+        spec = load_spec()
+        t0 = time.time()
+        audio, sr = gen_safe(spec, text)
+        import numpy as np
+        a = np.asarray(audio, dtype=np.float32)
+        peak = float(np.max(np.abs(a))) if a.size else 0.0
+        if peak > 0:
+            a = a * (0.95 / peak)
+        pcm16 = np.clip(a * 32767.0, -32768, 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm16.tobytes())
+        print(json.dumps({"ok": True,
+                          "wav_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+                          "sample_rate": int(sr),
+                          "seconds": round(len(a) / float(sr), 2),
+                          "elapsed": round(time.time() - t0, 1)},
+                         ensure_ascii=False), flush=True)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)
+    finally:
+        release_model()
+
+
+# ---------------------------------------------------------------------------
+# --list-speakers：载 CustomVoice 模型，吐内置音色名单（主人 m01087/m02174）
+# ---------------------------------------------------------------------------
+
+def list_speakers():
+    try:
+        raw = os.environ.get("VA_VOICE_JSON", "").strip()
+        spec = {}
+        if raw:
+            try:
+                spec = json.loads(raw)
+            except ValueError:
+                spec = {}
+        if not isinstance(spec, dict):
+            spec = {}
+        spec["variant"] = "customvoice"  # 内置音色只有 CustomVoice 模型带
+        M, _ = get_model(spec)
+        fn = getattr(M, "get_supported_speakers", None)
+        if fn is None:
+            inner = getattr(M, "model", None)
+            fn = getattr(inner, "get_supported_speakers", None) if inner is not None else None
+        speakers = list(fn()) if fn is not None else []
+        print(json.dumps({"ok": True, "speakers": [str(s) for s in speakers]}, ensure_ascii=False), flush=True)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)
+    finally:
+        release_model()
+
+
+if __name__ == "__main__":
+    if "--server" in sys.argv:
+        server_loop()
+    elif "--preview" in sys.argv:
+        preview_loop()
+    elif "--list-speakers" in sys.argv:
+        list_speakers()
+    else:
+        print("Usage: dsh_worker.py [--server | --preview | --list-speakers]")
+        sys.exit(1)

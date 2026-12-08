@@ -1,0 +1,52 @@
+- insert:
+    - id: dsh-yache-pet
+      name: dsh-yache-pet
+      config:
+        enabled: true
+
+        # ── 桌宠窗口 ──
+        petScale: 1
+        windowPosition: bottom-right
+        alwaysOnTop: true
+
+        # ── 语音链路：醒 ──
+        wakeWordEnabled: true
+        wakeWord: ''         # 出厂留空：用户装好自己在设置页填唤醒词（本机「小雅」存在 profile 层，不随包走）
+
+        # ── 语音链路：听（借 DSH 自带 SenseVoice，不重建）──
+        sttEngine: sensevoice
+
+        # ── 语音链路：说（Qwen3-TTS 1.7B 零盘语音克隆）──
+        ttsEngine: qwen3-tts
+        ttsVoice: ''
+        ttsEnabled: true
+
+        # ── 三条输出通道的开关 ──
+        speakReplies: true        # ① 对话回复 → 念正文（出声）
+        speakProactive: true      # ② 主动搭话 → 气泡 + 同步念读（出声）
+        bubbleEnabled: true       # ③ 心里想 → 只打字机气泡（静音）
+        bubbleTyping: true
+
+        # ── 自主行为引擎 ──
+        behaviorEngineEnabled: true
+        activityLevel: normal     # calm | normal | lively（待机行为频率）
+        quietHours: ''            # 勿扰时段，如 23:00-08:00
+        proactiveCooldownSec: 120
+        llmLinesEnabled: true     # LLM 现编台词（主人 m02530 定案开；冷启动初始值，面板可关）
+        llmLineBudgetPerHour: 6
+
+        # ── 余额（读凭证 + 联网，本地用户默认关，联网用户开）──
+        balanceEnabled: false
+        balanceSource: auto       # auto | api-key | account
+
+        # ── 其它 ──
+        weatherEnabled: true
+        includeSubagents: false
+
+    # ── STT 不再自带（2026-12-01 与主人定案：职责分清，STT 归 DSH 官方）──
+    # 转写服务 speech-to-text / speech-to-text-sensevoice 改由 DSH 官方 voice-input bundle 挂载
+    # （DSH 设置 →「实验性插件」→「语音输入」→ 打开）。依赖版本和 SenseVoice 模型都归 DSH 管，
+    # 用户升级 DSH 就用上新版；我们只 inject ctx.speechToText 来用，没打开时插件照样挂载、面板给引导。
+    # 从链路里摘除的原文（正本见 雅澈桌宠插件备份\dev-bak\20261201-191609\cordis.patch.yml.bak-20261201-191609）：
+    #   - id: speech-to-text            name: '@deepseek-ai/dsh-experimental-speech-to-text'            config: { defaultProvider: sensevoice-local }
+    #   - id: speech-to-text-sensevoice name: '@deepseek-ai/dsh-experimental-speech-to-text-sensevoice' config: { dataRoot: !!js dshHomePath('speech-to-text', 'sensevoice') }

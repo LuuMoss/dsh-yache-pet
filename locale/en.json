@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Yache · Voice-chain desktop pet",
+    "description": "A resident desktop voice companion: wake word + local SenseVoice STT + Qwen3-TTS voice cloning, wired to the live DSH session as its brain. Ships an autonomous behavior engine (boredom, affection, complaints) and a reusable BigFish art/action layer. The core voice chain runs fully local; balance and other online features are optional.",
+    "detail": "docs/DETAIL.md"
+  }
+}

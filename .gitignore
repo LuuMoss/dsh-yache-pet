@@ -1,0 +1,24 @@
+node_modules/
+*.log
+.DS_Store
+
+# 模型与运行时产物（体积大，不入库）
+runtime/models/
+runtime/__pycache__/
+*.onnx
+*.gguf
+
+# 克隆音色参考音频（用户私有，不入库）
+assets/voice-refs/
+
+# 本地设置覆盖
+.settings.local.json
+
+# 开发期时间戳副本与 Python 缓存（不入库、不入发布包；正本一律进 雅澈桌宠插件备份\）
+*.bak
+*.bak-*
+__pycache__/
+*.pyc
+
+# GPU 加速包正本（733MB 超 GitHub 单文件 100MB 硬顶，不 commit，只传 Release 资产）
+release-assets/
