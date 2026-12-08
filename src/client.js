@@ -791,7 +791,7 @@ window.__ModuleLoader__.load({
           tog('行为引擎', 'behaviorEngineEnabled'),
           drill('behavior.level', '待机活跃度'),
           tog('主动搭话', 'speakProactive'),
-          tog('LLM 现编台词', 'llmLinesEnabled'),
+          tog('碎碎念', 'llmLinesEnabled'),
         ]
         if (props.actions && props.actions.length) second.push(drill('behavior.act', '做个动作'))
       } else if (sub === 'more' || sub.indexOf('more.') === 0) {
@@ -3881,7 +3881,7 @@ window.__ModuleLoader__.load({
           Row({ label: '壁纸模糊', desc: '把背景图虚化，聊天字更清楚', disabled: !wOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskWallpaperBlur ?? 0, fmt: (v) => v + 'px', onChange: (v) => set('deskWallpaperBlur', v) }) }),
           Row({ label: '壁纸压暗', desc: '垫一层暗色，字看得更清', disabled: !wOn, children: Slide({ min: 0, max: 80, step: 5, value: st.deskWallpaperScrim ?? 20, fmt: (v) => v + '%', onChange: (v) => set('deskWallpaperScrim', v) }) }),
           // ② 界面液态玻璃
-          Row({ label: '界面液态玻璃', desc: '给对话区/输入框/侧栏加毛玻璃质感（只挑这三处关键面）', children: Switch({ value: gOn, onChange: (v) => set('deskGlassEnabled', v) }) }),
+          Row({ label: '界面液态玻璃', desc: '给对话区/输入框/侧栏/顶栏加毛玻璃质感（滑块一改三处同步）', children: Switch({ value: gOn, onChange: (v) => set('deskGlassEnabled', v) }) }),
           Row({ label: '玻璃模糊', disabled: !gOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskGlassBlur ?? 14, fmt: (v) => v + 'px', onChange: (v) => set('deskGlassBlur', v) }) }),
           Row({ label: '玻璃透明度', desc: '越低越透（能看见后面的壁纸）', disabled: !gOn, children: Slide({ min: 0, max: 100, step: 5, value: st.deskGlassOpacity ?? 55, fmt: (v) => v + '%', onChange: (v) => set('deskGlassOpacity', v) }) }),
           Row({ label: '玻璃色调', desc: '毛玻璃 tint 的颜色', disabled: !gOn, children: ColorRow({ value: st.deskGlassTint || '#0a0d16', onChange: (v) => set('deskGlassTint', v) }) }),
@@ -4304,7 +4304,7 @@ window.__ModuleLoader__.load({
           Row({ label: '主动搭话冷却', children: Slide({ min: 10, max: 600, step: 10, value: st.proactiveCooldownSec ?? 120, fmt: (v) => v + 's', onChange: (v) => set('proactiveCooldownSec', v) }) }),
           Row({ label: '空闲才搭话', desc: '多久没动静她才主动搭一句（秒）。推荐 180＝3 分钟；设小了搭得勤，设大了清净', children: Slide({ min: 30, max: 1800, step: 30, value: Math.min(1800, Math.max(30, Number(st.proactiveIdleSec) || 180)), fmt: (v) => Math.round(v) + ' 秒', onChange: (v) => set('proactiveIdleSec', v) }) }),
           Row({ label: '念主动搭话', desc: '她主动搭那句要不要出声（关掉＝只出气泡不出声）。你开着录音转写时她一句都不搭', children: Switch({ value: st.speakProactive !== false, onChange: (v) => set('speakProactive', v) }) }),
-          Row({ label: 'LLM 现编台词', desc: '她主动搭话的台词就是这里现编的（一句约 30 字，很省）；关掉后她不再自己找话搭', children: Switch({ value: st.llmLinesEnabled !== false, onChange: (v) => set('llmLinesEnabled', v) }) }),
+          Row({ label: '碎碎念', desc: '她主动搭话的台词就是这里现编的（一句约 30 字，很省）；关掉后她不再自己找话搭', children: Switch({ value: st.llmLinesEnabled !== false, onChange: (v) => set('llmLinesEnabled', v) }) }),
           Row({ label: '台词预算/小时', children: Slide({ min: 1, max: 30, step: 1, value: st.llmLineBudgetPerHour ?? 6, onChange: (v) => set('llmLineBudgetPerHour', v) }) }),
         ],
       })
@@ -4926,6 +4926,13 @@ window.__ModuleLoader__.load({
             })
           }
         }
+        // 玻璃关闭时清掉上次玻璃写进内联的属性（只清带标记的，不碰侧霜自己写的样式）
+        if (!glass) document.querySelectorAll('[data-yache-glass]').forEach((el) => {
+          el.style.removeProperty('backdrop-filter')
+          el.style.removeProperty('-webkit-backdrop-filter')
+          el.style.removeProperty('background')
+          delete el.dataset.yacheGlass
+        })
         // 侧栏 3D 磨砂：官方构建里侧栏列类名含 sidebarCol（mP3x-q_sidebarCol）；找不到再按几何启发（左贴边＋高＋窄）从 newSession 锚点上爬
         if (sideFrost) {
           const opaqueIn = (el) => { const b = getComputedStyle(el).backgroundColor; return b && b !== 'rgba(0, 0, 0, 0)' && b !== 'transparent' }
@@ -4976,6 +4983,69 @@ window.__ModuleLoader__.load({
             }
           }
         }
+        // 玻璃三处统一：侧栏列＋顶栏（标题行+标签行的最外层容器）也糊同一份 blur/tint，
+        // 拖滑块整块桌面同步变；放在 sideFrost 之后＝玻璃在场时以玻璃滑块为准，不维护两套优先级
+        if (glass) {
+          const gb = Math.max(0, Math.min(40, Number(cfg.deskGlassBlur) || 0))
+          const go = Math.max(0, Math.min(100, Number(cfg.deskGlassOpacity) || 0)) / 100
+          const gt = hexToRgba(cfg.deskGlassTint || '#0a0d16', go)
+          const applyGlass = (el) => {
+            if (!el) return
+            el.style.setProperty('backdrop-filter', 'blur(' + gb + 'px) saturate(1.2)', 'important')
+            el.style.setProperty('-webkit-backdrop-filter', 'blur(' + gb + 'px) saturate(1.2)', 'important')
+            el.style.setProperty('background', gt, 'important')
+            el.dataset.yacheGlass = '1'
+          }
+          // 侧栏列：与侧霜同判据（类名含 sidebarCol＋几何兜底），保证两条路径命中同一元素
+          let sbBox = null
+          document.querySelectorAll('[class*="sidebarCol"]').forEach((el) => {
+            const r = el.getBoundingClientRect()
+            if (!sbBox && r.left < 30 && r.height > 400 && r.width > 100 && r.width < 420) sbBox = el
+          })
+          if (!sbBox) {
+            document.querySelectorAll('[class*="newSession"], [class*="sessionRow"]').some((anchor) => {
+              let el = anchor
+              for (let i = 0; i < 12 && el && el !== document.body; i++) {
+                const r = el.getBoundingClientRect()
+                if (r.left < 30 && r.height > 400 && r.width > 100 && r.width < 420) { sbBox = el; return true }
+                el = el.parentElement
+              }
+              return false
+            })
+          }
+          applyGlass(sbBox)
+          // 顶栏：不猜哪个容器在 painting——直接铺一块与顶栏同高的毛玻璃垫层（原 topBox 方案
+          // 实测不生效：挑中的是无色层或实色层仍盖在上面）。垫层 z-index:-1＋DOM 顺序排在壁纸层
+          // 之后＝只糊壁纸不糊按钮文字；顶栏带内实色背景在这里打透，垫层从缝里透出来
+          const topOp = (el) => { const b = getComputedStyle(el).backgroundColor; return b && b !== 'rgba(0, 0, 0, 0)' && b !== 'transparent' }
+          // 顶栏带按标题簇所在的 <header> 定死（含标签行）：之前几何扫描把标签行排掉过两次——
+          // 标签行祖先链里也有对话列前缀、首行消息几何又随滚动漂，垫层下沿只盖到标题行就露壁纸横条；
+          // 这里直接取 header，整棵子树打透实色背景/边框/投影，垫层高度＝header 底边
+          const applyTopBand = () => {
+            const hdr = document.querySelector('[class*="titleCluster"]')?.closest('header') || null
+            const old = document.getElementById('yache-desk-glass-top')
+            if (!hdr) { if (old) old.remove(); return false }
+            ;[hdr, ...hdr.querySelectorAll('*')].forEach((el) => {
+              if (topOp(el)) {
+                el.style.setProperty('background', 'transparent', 'important')
+                el.style.setProperty('border-color', 'transparent', 'important')
+                el.style.setProperty('box-shadow', 'none', 'important')
+              }
+            })
+            const gTop = old || document.createElement('div')
+            if (!old) gTop.id = 'yache-desk-glass-top'
+            gTop.style.cssText = 'position:fixed;left:0;right:0;top:0;height:' + Math.ceil(hdr.getBoundingClientRect().bottom + 4) + 'px;z-index:-1;pointer-events:none;backdrop-filter:blur(' + gb + 'px) saturate(1.2);-webkit-backdrop-filter:blur(' + gb + 'px) saturate(1.2);background:' + gt + ';'
+            document.body.appendChild(gTop) // 重挂＝移到末尾：保证 DOM 顺序在壁纸层之后
+            return true
+          }
+          // 冷启动时 header 比本 effect 晚挂载：取不到就重试，否则垫层整场缺席、顶栏露生壁纸
+          let topBandTries = 0
+          const retryTopBand = () => { if (!applyTopBand() && topBandTries++ < 15) setTimeout(retryTopBand, 400) }
+          retryTopBand()
+        } else {
+          const gOff = document.getElementById('yache-desk-glass-top')
+          if (gOff) gOff.remove()
+        }
         // 壁纸层：固定全屏垫底（z-index:-1），压暗用 linear-gradient 烘进同一张背景；模糊时向外扩 blur 像素把虚化边推到屏外
         let wallEl = document.getElementById('yache-desk-wallpaper')
         if (wall) {
@@ -4986,6 +5056,9 @@ window.__ModuleLoader__.load({
           const ext = blur > 0 ? blur : 0
           const fit = cfg.deskWallpaperFit === 'contain' ? 'contain' : cfg.deskWallpaperFit === 'original' ? 'auto' : 'cover'
           wallEl.style.cssText = 'position:fixed;inset:-' + ext + 'px;z-index:-1;pointer-events:none;background-color:#0b0e14;background-image:' + bg + ';background-size:' + fit + ';background-position:center;background-repeat:no-repeat;' + (blur > 0 ? 'filter:blur(' + blur + 'px);' : '')
+          // 壁纸层刚建好会排在玻璃顶栏垫层后面盖住它——把垫层重挂到末尾保持"垫层在壁纸之上"
+          const gT = document.getElementById('yache-desk-glass-top')
+          if (gT) document.body.appendChild(gT)
         } else if (wallEl) {
           wallEl.remove()
         }

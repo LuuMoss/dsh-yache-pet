@@ -151,8 +151,8 @@ export const Config = Schema.object({
   quietHours: Schema.string().default('').description('勿扰时段，如 23:00-08:00（阶段3 生效）'),
   proactiveCooldownSec: Schema.number().default(120).description('主动搭话冷却（秒，阶段3 生效）'),
   proactiveIdleSec: Schema.number().default(180).description('她安静多久算「闲下来」该找你搭话（秒，读屏屏保用，30-1800）'),
-  llmLinesEnabled: Schema.boolean().default(false).description('允许 LLM 现编台词（阶段3 生效）'),
-  llmLineBudgetPerHour: Schema.number().default(6).description('LLM 现编台词每小时预算（阶段3 生效）'),
+  llmLinesEnabled: Schema.boolean().default(false).description('允许碎碎念（阶段3 生效）'),
+  llmLineBudgetPerHour: Schema.number().default(6).description('碎碎念每小时预算（阶段3 生效）'),
 
   // 余额（已接入：到点在主动搭话里播一次 DeepSeek 官方余额，缺钥匙/断网就安静跳过）
   balanceEnabled: Schema.boolean().default(false).description('余额播报总开关（读 DEEPSEEK_API_KEY 查 DeepSeek 官方余额，低于 2 元会提醒充值）'),

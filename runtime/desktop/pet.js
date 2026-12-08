@@ -1444,7 +1444,7 @@
         tog('行为引擎', 'behaviorEngineEnabled', true) +
         drill('behavior.level', '待机活跃度') +
         tog('主动搭话', 'speakProactive', true) +
-        tog('LLM 现编台词', 'llmLinesEnabled', true) +
+        tog('碎碎念', 'llmLinesEnabled', true) +
         ((meta.menu || []).length ? drill('behavior.act', '做个动作') : '')
       )
     if (kind === 'more') {

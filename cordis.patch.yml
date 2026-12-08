@@ -32,7 +32,7 @@
         activityLevel: normal     # calm | normal | lively（待机行为频率）
         quietHours: ''            # 勿扰时段，如 23:00-08:00
         proactiveCooldownSec: 120
-        llmLinesEnabled: true     # LLM 现编台词（主人 m02530 定案开；冷启动初始值，面板可关）
+        llmLinesEnabled: true     # 碎碎念（主人 m02530 定案开；冷启动初始值，面板可关）
         llmLineBudgetPerHour: 6
 
         # ── 余额（读凭证 + 联网，本地用户默认关，联网用户开）──

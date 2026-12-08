@@ -3,6 +3,14 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.1.1] — 2026-12-09 (pre-release, not yet published)
+
+### Changed
+- **Unified DSH-window appearance**: the window's top menu bar now shares the pet area's frosted-glass styling — the backdrop band is anchored to the real header element, so the tab row no longer exposes raw wallpaper.
+- **Renamed "LLM ad-lib lines" (LLM 现编台词) to "Murmurs" (碎碎念)** on every surface: in-window pet right-click menu, standalone-window pet right-click menu, behavior-engine settings row, and settings schema descriptions.
+
+### Fixed
+- Top band could miss the header on cold start (header mounts after the one-shot scan); the band builder now retries up to 15 times (400 ms apart) until the header exists, and removes itself if styling fails.
 ## [0.1.0] — 2026-12-07 (pre-release, not yet published)
 
 First public-ready release: a local voice desktop pet ("Yache") for DeepSeek Harness.

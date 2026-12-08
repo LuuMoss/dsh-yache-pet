@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
-  "notes": "首个预发布：唤醒词常驻、本地转写进会话、克隆音色念读、行为引擎、桌面小窗、天气/余额播报。",
-  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.0"
+  "version": "0.1.1",
+  "notes": "顶栏与桌宠毛玻璃外观统一（冷启动自动重试）；「LLM 现编台词」更名「碎碎念」。",
+  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.1"
 }
