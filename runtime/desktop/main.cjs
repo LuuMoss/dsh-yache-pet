@@ -23,7 +23,7 @@ try {
   )
   process.exit(3)
 }
-const { app, BrowserWindow, ipcMain, screen, shell, session } = electronApi
+const { app, BrowserWindow, ipcMain, screen, shell, session, net } = electronApi
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -43,6 +43,44 @@ if (process.platform === 'win32') {
 }
 
 const BASE = String(process.env.DSH_YACHE_BASE || '').replace(/\/+$/, '')
+// 宿主准入 fence 上线后页面必须与 API 同源才能进 fence：插件 spawn 时塞进来的
+// launch-token 地址，拿它预热 cookie 后走 BASE + '/page' 路由加载页面；
+// 换不到 cookie（宿主没给/失败）就回退 loadFile 老路，小窗降级不崩
+const AUTH_URL = String(process.env.DSH_YACHE_AUTH_URL || '').replace(/\/+$/, '')
+let cookieWarmed = false
+async function warmCookie() {
+  if (cookieWarmed || !AUTH_URL || !BASE) return
+  cookieWarmed = true
+  try {
+    await net.fetch(AUTH_URL, { redirect: 'follow' })
+  } catch (e) {
+    log('cookie 预热失败：' + (e && e.message))
+  }
+}
+function sessionHasCookie(url) {
+  return new Promise((resolve) => {
+    try {
+      const r = session.defaultSession.cookies.get({ url })
+      if (r && typeof r.then === 'function') r.then((cs) => resolve(Array.isArray(cs) && cs.length > 0), () => resolve(false))
+      else session.defaultSession.cookies.get({ url }, (cs) => resolve(Array.isArray(cs) && cs.length > 0))
+    } catch { resolve(false) }
+  })
+}
+async function loadPet(q) {
+  const search = q.toString()
+  if (AUTH_URL && BASE) {
+    await warmCookie()
+    if (await sessionHasCookie(BASE)) {
+      try {
+        await win.loadURL(BASE + '/page?' + search)
+        return
+      } catch (e) {
+        log('loadURL page 失败：' + (e && e.message))
+      }
+    }
+  }
+  return win.loadFile(path.join(__dirname, 'pet.html'), { search })
+}
 // petScale 现在有两个来源：环境变量（插件 spawn 时按当时的设置给的初值）与右键菜单「大小」档
 // （渲染端报 yache:scale，改完全局设置再让主进程按新比例重建窗口）——所以 SCALE 不能再是 const。
 let SCALE = Math.min(1.5, Math.max(0.15, Number(process.env.DSH_YACHE_SCALE) || 0.4))
@@ -290,8 +328,8 @@ app
       win = null
     })
     const q = new URLSearchParams({ base: BASE, scale: String(SCALE), sheet: `${SHEET_W}x${SHEET_H}` })
-    win.loadFile(path.join(__dirname, 'pet.html'), { search: q.toString() }).catch((e) => {
-      log(`loadFile 失败：${e && e.message}`)
+    loadPet(q).catch((e) => {
+      log(`页面加载失败：${e && e.message}`)
       app.exit(1)
     })
     log(`窗口就绪 ${WIN_W}x${WIN_H} @${start.x},${start.y} base=${BASE}`)
@@ -448,7 +486,7 @@ ipcMain.on('yache:scale', (_e, s) => {
   geoSet(c.x, c.y)
   writePos(cur)
   const q = new URLSearchParams({ base: BASE, scale: String(SCALE), sheet: `${SHEET_W}x${SHEET_H}` })
-  win.loadFile(path.join(__dirname, 'pet.html'), { search: q.toString() }).catch((e) => log(`换大小重载失败：${e && e.message}`))
+  loadPet(q).catch((e) => log(`换大小重载失败：${e && e.message}`))
   log(`大小改为 ${SCALE}，窗口 ${nw}x${nh} @${cur.x},${cur.y}`)
 })
 

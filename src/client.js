@@ -658,8 +658,7 @@ window.__ModuleLoader__.load({
         localStorage.setItem(POS_KEY, JSON.stringify(wp ? { ...p, wp } : p))
       } catch {}
     }
-    // 右键菜单调的大小也存 localStorage（同位置思路）：有存档优先，没存档才跟随设置页 petScale。
-    const SCALE_KEY = 'yache-pet:scale'
+    // 大小只有一条真值：全局配置 petScale（设置页滑块与右键菜单「大小」都写它），不再另存 localStorage 存档。
     const SIZES = [
       ['极小', 0.25],
       ['小', 0.4],
@@ -671,18 +670,6 @@ window.__ModuleLoader__.load({
       ['once', '说完即关'],
       ['chat', '停止词才关'],
     ]
-    function loadScale(fallback) {
-      try {
-        const v = Number(localStorage.getItem(SCALE_KEY))
-        if (Number.isFinite(v) && v >= 0.15 && v <= 1.5) return v
-      } catch {}
-      return fallback
-    }
-    function saveScale(s) {
-      try {
-        localStorage.setItem(SCALE_KEY, String(s))
-      } catch {}
-    }
 
     // AudioBuffer（已重采样到 16k）→ 单声道 16bit PCM WAV 字节（SenseVoice 要 WAV bytes）。
     function encodeWav(audioBuffer) {
@@ -2193,7 +2180,7 @@ window.__ModuleLoader__.load({
       const cfg = useConfig()
       const cfgRef = useRef(cfg)
       cfgRef.current = cfg
-      const [scale, setScale] = useState(() => loadScale(clamp(Number(CFG.petScale) || 0.4, 0.15, 1.5)))
+      const [scale, setScale] = useState(() => clamp(Number(CFG.petScale) || 0.4, 0.15, 1.5))
       const petW = Math.round(W * scale)
       const petH = Math.round(H * scale)
       const [bubble, setBubble] = useState('')
@@ -2229,11 +2216,9 @@ window.__ModuleLoader__.load({
           setPos(sp)
         }
       }, [cfg.windowPosition, petW, petH])
-      // 用户没用过右键菜单调大小（无存档）才跟随设置页 petScale；用过就以菜单存档为准。
+      // 大小唯一真值＝全局配置 petScale：设置页滑块与右键菜单「大小」都写它，这里恒跟随。
       useEffect(() => {
-        if (!localStorage.getItem(SCALE_KEY)) {
-          setScale(clamp(Number(cfg.petScale) || 0.4, 0.15, 1.5))
-        }
+        setScale(clamp(Number(cfg.petScale) || 0.4, 0.15, 1.5))
       }, [cfg.petScale])
 
       // —— 帧序列渲染器——
@@ -3414,7 +3399,15 @@ window.__ModuleLoader__.load({
               },
               onScale: (s) => {
                 setScale(s)
-                saveScale(s)
+                // 与设置页滑块同一条路：写全局配置 petScale（菜单与设置页从此共用一个真值）
+                cfgSet({ petScale: s })
+                fetch(PREFIX + '/settings', {
+                  method: 'PUT',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ petScale: s }),
+                })
+                  .then(() => void loadCfg())
+                  .catch(() => {})
                 setMenu(null)
               },
               onMute: () => setMuted((m) => !m),
@@ -3829,7 +3822,7 @@ window.__ModuleLoader__.load({
           Row({ label: '气泡内字体颜色', desc: '打字机气泡里的文字颜色（金黄 #fbbf24 是重点色）', children: ColorRow({ value: st.bubbleFontColor || '#222222', onChange: (v) => set('bubbleFontColor', v) }) }),
           Row({ label: '气泡框颜色', desc: '打字机气泡框整体背景色（尾巴三角同色跟随）', children: ColorRow({ value: st.bubbleBgColor || '#ffffff', onChange: (v) => set('bubbleBgColor', v) }) }),
           Row({ label: '气泡框透明', desc: '0=全透只见字，100=实心（默认 94）', children: Slide({ min: 0, max: 100, step: 1, value: st.bubbleBgOpacity ?? 94, fmt: (v) => v + '%', onChange: (v) => set('bubbleBgOpacity', v) }) }),
-          Row({ label: '桌宠大小', desc: '右键菜单「大小」优先于这里', children: Slide({ min: 0.15, max: 1.5, step: 0.05, value: st.petScale ?? 0.4, fmt: (v) => '×' + Number(v).toFixed(2), onChange: (v) => set('petScale', v) }) }),
+          Row({ label: '桌宠大小', desc: '右键菜单「大小」与这里同步，改哪边都生效', children: Slide({ min: 0.15, max: 1.5, step: 0.05, value: st.petScale ?? 0.4, fmt: (v) => '×' + Number(v).toFixed(2), onChange: (v) => set('petScale', v) }) }),
           Row({ label: '初始位置', desc: '改这里她就跟着换角；同一个角下拖过的位置会被记住（独立小窗与窗口内都一样）', children: Sel({ value: st.windowPosition || 'bottom-right', options: [{ value: 'bottom-right', label: '右下角' }, { value: 'bottom-left', label: '左下角' }, { value: 'top-right', label: '右上角' }, { value: 'top-left', label: '左上角' }], onChange: (v) => set('windowPosition', v) }) }),
           Row({
             label: '独立窗口模式',

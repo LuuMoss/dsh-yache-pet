@@ -3,6 +3,15 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.1.3] — 2026-12-09 (pre-release, not yet published)
+
+### Added
+- **Admission fence on all plugin HTTP routes**: every request under the plugin's route prefix now passes the host's per-request check — anonymous requests get 401, foreign-origin requests without a session cookie get 403 (same wiring as the official open-in-app route). The standalone mini window warms a session cookie via a launch-token URL, then loads its page from the plugin's own `/page` route (same origin as its API); if the cookie can't be obtained it falls back to `loadFile`, degrading gracefully instead of crashing.
+
+### Fixed
+- **Standalone mini window boots again**: after the fence landed, the window's `file://` page could no longer reach the API (its `Origin: null` fetches were rejected wholesale) and the relative `pet.js` reference 404'd against the route table, leaving a transparent blank window. The window is now served from the `/page` route, which also serves `pet.js`, keeping page and API same-origin.
+- **Unified desktop-pet sizing**: the settings-page 桌宠外观 slider and the right-click size menu now write the same source of truth (`petScale` in global settings) instead of the menu saving a hidden local archive that permanently overrode the slider. The standalone window re-syncs within ~5 s through its existing config poll (reusing the `yacheWin.scale` IPC), so dragging the slider resizes both the in-window pet and the mini window live.
+
 ## [0.1.2] — 2026-12-09 (pre-release, not yet published)
 
 ### Added

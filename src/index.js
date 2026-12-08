@@ -1389,7 +1389,7 @@ function findElectron() {
   return cands.map((p) => (p ? String(p).trim() : '')).find((p) => p && existsSync(p)) || ''
 }
 
-export const inject = ['webServer', 'sessionController', 'llm']
+export const inject = ['webServer', 'sessionController', 'llm', 'connection']
 
 // STT 服务没挂载时的统一文案（只这一条路，别各写各的）：ctx.speechToText 不在 = 用户没开 DSH 官方「语音输入」bundle。
 const STT_OFF = 'DSH 的「语音输入」没启用：去 DSH 设置 →「实验性插件」→ 打开「语音输入」（SenseVoice 依赖和模型由它自己装，我们不再自带）'
@@ -2059,6 +2059,9 @@ export function apply(ctx, config) {
     delete env.ELECTRON_RUN_AS_NODE
     delete env.ELECTRON_NO_ATTACH_CONSOLE
     env.DSH_YACHE_BASE = base + PREFIX
+    // 小窗换 cookie 用：宿主 connection 服务给本进程 launch token 拼出的地址；
+    // 小窗主进程拿它预热 cookie 后才能进准入 fence（换不到就回退 loadFile 老路）
+    try { env.DSH_YACHE_AUTH_URL = String(ctx.connection?.authenticatedUrl?.(base) || '') } catch { env.DSH_YACHE_AUTH_URL = '' }
     env.DSH_YACHE_SCALE = String(Number(cfgNow(config.petScale, 0.4)) || 0.4)
     env.DSH_YACHE_POS = DESKTOP_POS
     // 初始位置四角 + 置顶：小窗主进程自己不开口问设置，只在 spawn 时吃这两个初值
@@ -2115,6 +2118,11 @@ export function apply(ctx, config) {
         path: PREFIX,
         handler: async (req, res) => {
           try {
+            // 宿主准入（治本）：connection 服务逐请求查 Host/Origin  fence 与登录 cookie
+            //（官方 open-in-app 路由同款接法）。不可信来源 403、未认证 401，
+            // 只有 DSH 自家浏览器（带 cookie）和换到 cookie 的小窗能进来
+            const rej = ctx.connection?.requestRejection?.(req)
+            if (rej !== void 0) { res.statusCode = rej; res.end(); return }
             const url = new URL(req.url || '/', 'http://localhost')
             const rest = decodeURIComponent(url.pathname.slice(PREFIX.length + 1))
             if (rest === 'manifest') {
@@ -2125,6 +2133,19 @@ export function apply(ctx, config) {
               // 关于卡头像：与插件开关列表同款 icon.svg（发布后 DSH 用同一份文件画插件卡）。
               const f = join(HERE, '..', 'icon.svg')
               return existsSync(f) ? sendFile(res, f, 'image/svg+xml', req) : (res.writeHead(404), res.end())
+            }
+            if (rest === 'page') {
+              // 小窗页面改由本路由服务（与 API 同源）：宿主准入 fence 上线后，
+              // file:// 页的 fetch 带 Origin: null 会被整片拒掉；从 webServer 服务页面
+              // 后页面与 API 同源，换到 cookie 的请求就都能进 fence
+              const f = join(HERE, '..', 'runtime', 'desktop', 'pet.html')
+              return existsSync(f) ? sendFile(res, f, 'text/html; charset=utf-8', req) : (res.writeHead(404), res.end())
+            }
+            if (rest === 'pet.js') {
+              // 小窗页面改由 http 服务后，pet.html 里 <script src="pet.js"> 的相对引用落到这条路由；
+              // 不补它脚本就 404，透明窗一片空（窗在、人不出来）
+              const f = join(HERE, '..', 'runtime', 'desktop', 'pet.js')
+              return existsSync(f) ? sendFile(res, f, 'text/javascript; charset=utf-8', req) : (res.writeHead(404), res.end())
             }
             if (rest === 'state') {
               const since = Number(url.searchParams.get('since') || 0)

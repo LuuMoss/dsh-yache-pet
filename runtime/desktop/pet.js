@@ -644,6 +644,9 @@
       deadRounds = 0
       cfg = c2
       syncBubbleBox()
+      // 大小也走这条巡检：设置页改了 petScale（本窗口收不到推送），5 秒内让主进程按新比例原地重建窗口
+      const ns = Number(c2.petScale)
+      if (Number.isFinite(ns) && ns >= 0.15 && ns <= 1.5 && Math.abs(ns - SCALE) > 1e-3 && window.yacheWin && window.yacheWin.scale) window.yacheWin.scale(ns)
     }, 5000).unref?.()
     requestAnimationFrame((t) => {
       last = t
