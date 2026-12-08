@@ -40,6 +40,11 @@
    dsh plugin --profile desktop add github:LuuMoss/dsh-yache-pet
    ```
    装进当前 profile（包被放进 `~\.dsh\profiles\desktop\node_modules\` 并登记，插件数据目录落在 `~\.dsh\yache-pet\`）
+   - 进度卡在 `downloaded 0` 干等：这 168 MiB 的下载不显示在进度条里，等 3~10 分钟属正常。开了代理仍不动是因为 Node 不读系统代理，先在终端临时挂上再装（端口换成你自己代理软件的，Clash 常见 7890）：
+     ```powershell
+     $env:HTTPS_PROXY = "http://127.0.0.1:7890"
+     dsh plugin --profile desktop add github:LuuMoss/dsh-yache-pet
+     ```
    - GitHub 连不上时：到 [Releases](releases) 下载 `dsh-yache-pet-v0.1.0.zip` 整层解压，再 add 那个解压目录，例如：
      ```powershell
      dsh plugin --profile desktop add "$env:USERPROFILE\Downloads\dsh-yache-pet"
