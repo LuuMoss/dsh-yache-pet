@@ -1,5 +1,7 @@
 # 助手 · 语音链路桌宠（dsh-yache-pet）
 
+![封面：大肥鱼介绍雅澈语音桌宠](docs/screenshots/cover.png)
+
 > 检查更新：DSH 设置 → 插件「雅澈语音桌宠」→ 关于 → 检查更新。
 
 > 常驻桌面的语音链路桌宠：唤醒词 + 本地 SenseVoice 听 + Qwen3-TTS 克隆嘴，
@@ -84,6 +86,18 @@ dsh-yache-pet/
     ├── README.md         # 美术/动作层来源（大肥鱼，MIT）
     └── pet/              # 帧美术 46 动作 + actions.json（见 assets/README.md）
 ```
+
+## 设置页长什么样
+
+| 桌宠外观 | 桌面外观 |
+|---|---|
+| ![桌宠外观](docs/screenshots/settings-pet-appearance.png) | ![桌面外观](docs/screenshots/settings-desktop-appearance.png) |
+| **唤醒词** | **语音克隆** |
+| ![唤醒词](docs/screenshots/settings-wake-word.png) | ![语音克隆](docs/screenshots/settings-voice-clone.png) |
+| **STT 语音转写** | **TTS 语音合成** |
+| ![STT](docs/screenshots/settings-stt.png) | ![TTS](docs/screenshots/settings-tts.png) |
+| **行为引擎** | **扩展功能** |
+| ![行为引擎](docs/screenshots/settings-behavior.png) | ![扩展功能](docs/screenshots/settings-extensions.png) |
 
 ## 文档
 
