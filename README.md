@@ -45,6 +45,12 @@
      dsh plugin --profile desktop add "$env:USERPROFILE\Downloads\dsh-yache-pet"
      ```
      ⚠️ 目录方式是**链接安装**：装完解压文件夹不能删除或移动（换位置=先 `dsh plugin --profile desktop remove dsh-yache-pet` 再 add 新位置）
+     - 之前已经用目录方式装过、想断掉链接改直装？**完全退出 DSH** 后依次执行：
+       ```powershell
+       dsh plugin --profile desktop remove dsh-yache-pet
+       dsh plugin --profile desktop add github:LuuMoss/dsh-yache-pet
+       ```
+       音色、设置、已下载的运行时和模型都在数据目录 `~\.dsh\yache-pet\`，不会丢；重启启用后，原来的解压文件夹就可以删了
 2. 重启 DSH，设置 → 插件里启用「雅澈语音桌宠」
 3. 设置 → 插件 → 雅澈语音桌宠 → **语音**卡里的「引擎」一键安装：
    - **Python 环境**（自带 embed，约 13 MB + 依赖，全程进度条，无需自己装 python/pip）
