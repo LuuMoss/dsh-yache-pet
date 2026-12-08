@@ -13,7 +13,7 @@ export const Config = Schema.object({
   characterId: Schema.string().default('whaletail-maid').description('固定角色：鲸尾女仆（本插件不导入其他角色）'),
 
   // 人设（personaMode 决定用哪份，见 index.js 的 resolvePersona）：
-  //   system = 读 DSH 全局人格文件 <DSH_HOME>/AGENT.md（本机即 C:\Users\Moss\.dsh\AGENT.md），系统改了她跟着改；
+  //   system = 读 DSH 全局人格文件 <DSH_HOME>/AGENT.md（即 <用户目录>\.dsh\AGENT.md），系统改了她跟着改；
   //   custom = 用下面 persona 框里填的那份（快照，不跟随系统）。
   // 两条都读不到内容时不注入人设，模型原样说话（用户定案：不做兜底人设）。
   personaMode: Schema.union(['system', 'custom']).default('system')
@@ -119,7 +119,7 @@ export const Config = Schema.object({
     .description('交流框正文晚几秒出现（0=立即出现、完全不接管；N=她答完后正文压 N 秒才亮出来，跟桌宠念读对齐。拖动即时生效不用重启。接管后这条气泡由桌宠绘制，代码块和表格样式比官方朴素）')
     .volatile(),
   ttsEngineDir: Schema.string().default('').description('模型目录（空=自动读引擎数据文件 tts_base_dir；也可指定本机现成的模型目录复用）'),
-  ttsEngineSrc: Schema.string().default('').description('引擎脚本目录（空=自动 <数据目录>\\plugins\\yache-local-voice\\yache_engine）'),
+  ttsEngineSrc: Schema.string().default('').description('引擎脚本目录（空=自动 <插件目录>\\engine）'),
   ttsEnabled: Schema.boolean().default(true).description('启用念读（克隆和系统嗓子都关=只打字）'),
 
   // 三条输出通道（①③已生效；②主动搭话阶段2 接入后生效）

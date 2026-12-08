@@ -146,10 +146,9 @@ const briefDetailOf = (cfg) => {
   const d = String(cfgNow(cfg?.speakBriefDetail, PARAPHRASE_DETAIL_DEFAULT)).trim().toLowerCase()
   return PARAPHRASE_DETAIL[d] ? d : PARAPHRASE_DETAIL_DEFAULT
 }
-// 转述为什么失败要能看见：一次一行，临时调试文件走 E:\tmp。
-// 调试日志总闸：默认关——发布版别的机器没有 E 盘，不设这个环境变量就一个字节都不落盘。
+// 转述为什么失败要能看见：一次一行。调试日志总闸：默认关——发布版不设环境变量一个字节都不落盘；开了落系统临时目录（不写死 E 盘，通用机器都有）。
 const DEBUG_LOG = process.env.DSH_YACHE_DEBUG === '1'
-const PARAPHRASE_LOG = 'E:\\tmp\\yache-paraphrase.log'
+const PARAPHRASE_LOG = join(process.env.TEMP || join(homedir(), 'AppData', 'Local', 'Temp'), 'yache-paraphrase.log')
 const paraFailReason = (err) =>
   err && (err.name === 'TimeoutError' || err.name === 'AbortError' || /abort|timeout/i.test(String(err && err.message)))
     ? '超时'
@@ -325,7 +324,7 @@ const PROACTIVE_MAX_TOKENS = 120
 //  定案：提到 60 秒。台词是流式回的，到手就弹（见下面「半路接手」那条），
 // 所以实际多半 30~45 秒听到第一句；失败只吃 proactiveCooldownSec，不刷屏重试。
 const PROACTIVE_TIMEOUT_MS = 60000
-const PROACTIVE_LOG = 'E:\\tmp\\yache-proactive.log'
+const PROACTIVE_LOG = join(process.env.TEMP || join(homedir(), 'AppData', 'Local', 'Temp'), 'yache-proactive.log')
 function proactiveLog(what) {
   if (!DEBUG_LOG) return
   try {
@@ -1382,7 +1381,7 @@ async function sha256File(p, onProgress) {
 // 画面数据仍从本插件的 HTTP 路由取。运行时优先用 DSH_PET_ELECTRON_PATH / 本机 ~/.dsh/electron/electron.exe。
 const DESKTOP_MAIN = join(HERE, '..', 'runtime', 'desktop', 'main.cjs')
 const DESKTOP_POS = join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'dsh-yache-pet', 'desktop-pos.json')
-const DESKTOP_LOG = 'E:\\tmp\\yache-desktop.log' // 调试日志按用户规矩落 E 盘
+const DESKTOP_LOG = join(process.env.TEMP || join(homedir(), 'AppData', 'Local', 'Temp'), 'yache-desktop.log') // 调试日志落系统临时目录（通用，不写死盘符）
 function findElectron() {
   const cands = [process.env.DSH_YACHE_ELECTRON, process.env.DSH_PET_ELECTRON_PATH]
   const up = homedir()
@@ -1773,10 +1772,10 @@ export function apply(ctx, config) {
       // 整条没了（=卸载）才删插件装的依赖；停用只把 enabled 改 false、条目还在，重启条目也在→都跳过。
       // 拿不到 configEditor 或读不动→不确定→宁可漏删也不误删。只删 python 环境/GPU 包/引擎 venv。
       //  事故修正：整机重启时 entries() 已经读不到/为空，旧写法把「读不到」当成「条目没了」，
-      // 21:41:18 一把 rmSync 掉 C:\Users\Moss\tts-lab\qwen3-tts-1.7b\.venv，克隆嗓当场回退机器人嗓。
+      // 21:41:18 一把 rmSync 掉用户 tts-lab 里的 qwen3-tts-1.7b\.venv，克隆嗓当场回退机器人嗓。
       // 现规则：①条目比对放宽（id / name / moduleName / patchId，兼容 include: 前缀）；
       // ②读不到、抛错、或 entries() 返回空数组——一律**不删**，只有明确读到非空清单且里面确实没有本插件才删；
-      // ③真删了就往 E:\tmp 落一行日志，事后可查是谁删的。
+      // ③真删了就往系统临时目录 yache-cleanup.log 落一行日志，事后可查是谁删的。
       try {
         const editor = ctx.get('configEditor')
         if (!editor || typeof editor.entries !== 'function') return
@@ -1790,7 +1789,7 @@ export function apply(ctx, config) {
         const stamp = (msg) => {
           if (!DEBUG_LOG) return
           try {
-            appendFileSync('E:\\tmp\\yache-cleanup.log', new Date().toISOString() + '  ' + msg + '\n')
+            appendFileSync(join(process.env.TEMP || join(homedir(), 'AppData', 'Local', 'Temp'), 'yache-cleanup.log'), new Date().toISOString() + '  ' + msg + '\n')
           } catch {}
         }
         stamp('判定为已卸载（读到 ' + list.length + ' 条插件条目，里面没有本插件），开始清理：' + cleanupTargets(config).map((t) => t.path).join(' | '))
@@ -2898,15 +2897,30 @@ export function apply(ctx, config) {
               return sendJson(res, r)
             }
             if (rest === 'tts-setup/gpu-uninstall' && req.method === 'POST') {
-              // 卸载 GPU 加速包：先杀引擎（释放已加载的 cuda dll），再删 cudaDir；下次念自动回落 CPU 四件套。
+              // 卸载 GPU 加速包：杀引擎→**等进程真退出**（cuda dll 被扣着删不掉）→删 cudaDir（带重试防 AV 瞬占）。主人 2026-12-07 实测卸载失败定的修法。
+              const proc = ttsProc
               ttsKill()
+              if (proc && proc.exitCode === null) {
+                await new Promise((r) => {
+                  const t = setTimeout(() => {
+                    try { proc.kill('SIGKILL') } catch { /* 竞态下已退 */ }
+                    setTimeout(r, 300)
+                  }, 2000)
+                  proc.once('exit', () => { clearTimeout(t); r() })
+                })
+              }
               const cd = ttsPaths(config).cudaDir
-              try {
-                rmSync(cd, { recursive: true, force: true })
-                return sendJson(res, { ok: true, removed: cd })
-              } catch (e) {
-                res.writeHead(500, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e) }))
+              for (let i = 0; ; i++) {
+                try {
+                  rmSync(cd, { recursive: true, force: true })
+                  return sendJson(res, { ok: true, removed: cd })
+                } catch (e) {
+                  if (i >= 2) {
+                    res.writeHead(500, { 'content-type': 'application/json' })
+                    return res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e) }))
+                  }
+                  await new Promise((r) => setTimeout(r, 500))
+                }
               }
             }
             if (rest === 'tts-setup/engines') {

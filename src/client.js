@@ -1493,7 +1493,7 @@ window.__ModuleLoader__.load({
                   }),
                   Row({
                     label: 'GPU 加速包',
-                    desc: eng.cudaPack ? '已装（CUDA 版 ggml + cuBLAS，N 卡提速）' : 'CPU 模式引擎已自带（CPU 包内置，N 卡和非 N 卡都能用 CPU 出声，无需下载）。GPU 加速包只是 NVIDIA 显卡提速用的可选件（约 733MB）——AMD / 核显 / 无独显用户不用下，念读照常工作。在线下载慢的话（国内代理普遍只有零点几 MB/s），可以用浏览器／IDM／网盘等别的工具从这个发布页手动下载同一个包：github.com/LuuMoss/yache-local-voice/releases/tag/v0.1.1（文件 yache-cuda-windows-x64.zip），解压后把里面的文件直接拷进 ' + (eng.cudaDir || '%LOCALAPPDATA%\\dsh-yache-pet\\yache-cuda') + '（没有这个文件夹就先新建），拷完点右边「重新体检」就会认出已装。',
+                    desc: eng.cudaPack ? '已装（CUDA 版 ggml + cuBLAS，N 卡提速）' : 'CPU 模式引擎已自带（CPU 包内置，N 卡和非 N 卡都能用 CPU 出声，无需下载）。GPU 加速包只是 NVIDIA 显卡提速用的可选件（约 733MB）——AMD / 核显 / 无独显用户不用下，念读照常工作。在线下载慢的话（国内代理普遍只有零点几 MB/s），可以用浏览器／IDM／网盘等别的工具从这个发布页手动下载同一个包：github.com/LuuMoss/dsh-yache-pet/releases/tag/cuda-pack-v1（文件 yache-cuda-windows-x64.zip），解压后把里面的文件直接拷进 %LOCALAPPDATA%\\dsh-yache-pet\\yache-cuda（粘贴到资源管理器地址栏就能进；没有这个文件夹就先新建），拷完点右边「重新体检」就会认出已装。',
                     children: [
                       MiniBtn({ text: eng.cudaPack ? '卸载' : '下载', disabled: running, onClick: () => (eng.cudaPack ? uninstallGpu() : startJob('gpu')) }),
                       // 手动拷完 dll 后不用关页面重开，点一下立刻重认
