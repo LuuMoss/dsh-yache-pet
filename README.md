@@ -35,19 +35,22 @@
 
 要求：**Windows** + 已安装 **DeepSeek Harness（DSH）桌面端**。纯 CPU 就能出声（N 卡可选装 GPU 加速包提速）。
 
-1. 到本仓 [Releases](releases) 下载 `dsh-yache-pet-v0.1.0.zip`（约 168 MiB，含全部美术）
-2. 解压到你选的任意固定文件夹（zip 里自带 `dsh-yache-pet\` 这一层，整层解出；下面以解压到「下载」目录为例）
-3. **完全退出 DSH 桌面端**，在终端执行（解压到别处就把路径换成你的位置）：
+1. **完全退出 DSH 桌面端**，在终端执行（从 GitHub 直装，真拷贝，和市场里装的一模一样；连美术约 168 MiB，首次装要等几分钟）：
    ```powershell
-   dsh plugin --profile desktop add "$env:USERPROFILE\Downloads\dsh-yache-pet"
+   dsh plugin --profile desktop add github:LuuMoss/dsh-yache-pet
    ```
-   装进当前 profile（DSH 会把包拷进 `~\.dsh\profiles\desktop\node_modules\` 并登记，插件的数据目录才落在 `~\.dsh\yache-pet\`）
-4. 重启 DSH，设置 → 插件里启用「雅澈语音桌宠」
-5. 设置 → 插件 → 雅澈语音桌宠 → **语音**卡里的「引擎」一键安装：
+   装进当前 profile（包被放进 `~\.dsh\profiles\desktop\node_modules\` 并登记，插件数据目录落在 `~\.dsh\yache-pet\`）
+   - GitHub 连不上时：到 [Releases](releases) 下载 `dsh-yache-pet-v0.1.0.zip` 整层解压，再 add 那个解压目录，例如：
+     ```powershell
+     dsh plugin --profile desktop add "$env:USERPROFILE\Downloads\dsh-yache-pet"
+     ```
+     ⚠️ 目录方式是**链接安装**：装完解压文件夹不能删除或移动（换位置=先 `dsh plugin --profile desktop remove dsh-yache-pet` 再 add 新位置）
+2. 重启 DSH，设置 → 插件里启用「雅澈语音桌宠」
+3. 设置 → 插件 → 雅澈语音桌宠 → **语音**卡里的「引擎」一键安装：
    - **Python 环境**（自带 embed，约 13 MB + 依赖，全程进度条，无需自己装 python/pip）
    - **TTS/STT 模型**（按需下载，带进度条）
    - **GPU 加速包**（可选，N 卡提速；CPU 模式不需要，随时可装可卸）
-6. 设好**唤醒词**（默认「助手」，可改成任何两三个字，留空=不听唤），说唤醒词就能开始对话
+4. 设好**唤醒词**（默认「助手」，可改成任何两三个字，留空=不听唤），说唤醒词就能开始对话
 
 > 装过 Hermes 端 `yache-local-voice` 的用户可「一键导入 Hermes 音色/引擎」，复用现成 venv+模型，零下载。
 
