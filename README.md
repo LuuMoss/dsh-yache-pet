@@ -36,10 +36,10 @@
 要求：**Windows** + 已安装 **DeepSeek Harness（DSH）桌面端**。纯 CPU 就能出声（N 卡可选装 GPU 加速包提速）。
 
 1. 到本仓 [Releases](releases) 下载 `dsh-yache-pet-v0.1.0.zip`（约 168 MiB，含全部美术）
-2. 解压到任意固定文件夹（zip 里自带 `dsh-yache-pet\` 这一层，整层解出，例如 `D:\dsh-plugins\dsh-yache-pet\`）
-3. **完全退出 DSH 桌面端**，在终端执行（把路径换成你解压的位置）：
+2. 解压到你选的任意固定文件夹（zip 里自带 `dsh-yache-pet\` 这一层，整层解出；下面以解压到「下载」目录为例）
+3. **完全退出 DSH 桌面端**，在终端执行（解压到别处就把路径换成你的位置）：
    ```powershell
-   dsh plugin --profile desktop add "D:\dsh-plugins\dsh-yache-pet"
+   dsh plugin --profile desktop add "$env:USERPROFILE\Downloads\dsh-yache-pet"
    ```
    装进当前 profile（DSH 会把包拷进 `~\.dsh\profiles\desktop\node_modules\` 并登记，插件的数据目录才落在 `~\.dsh\yache-pet\`）
 4. 重启 DSH，设置 → 插件里启用「雅澈语音桌宠」
