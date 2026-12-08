@@ -3881,7 +3881,7 @@ window.__ModuleLoader__.load({
           Row({ label: '壁纸模糊', desc: '把背景图虚化，聊天字更清楚', disabled: !wOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskWallpaperBlur ?? 0, fmt: (v) => v + 'px', onChange: (v) => set('deskWallpaperBlur', v) }) }),
           Row({ label: '壁纸压暗', desc: '垫一层暗色，字看得更清', disabled: !wOn, children: Slide({ min: 0, max: 80, step: 5, value: st.deskWallpaperScrim ?? 20, fmt: (v) => v + '%', onChange: (v) => set('deskWallpaperScrim', v) }) }),
           // ② 界面液态玻璃
-          Row({ label: '界面液态玻璃', desc: '给对话区/输入框/侧栏/顶栏加毛玻璃质感（滑块一改三处同步）', children: Switch({ value: gOn, onChange: (v) => set('deskGlassEnabled', v) }) }),
+          Row({ label: '界面液态玻璃', desc: '给对话区/输入框/顶栏加毛玻璃质感（侧栏归「侧栏模糊/侧栏透明度」管）', children: Switch({ value: gOn, onChange: (v) => set('deskGlassEnabled', v) }) }),
           Row({ label: '玻璃模糊', disabled: !gOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskGlassBlur ?? 14, fmt: (v) => v + 'px', onChange: (v) => set('deskGlassBlur', v) }) }),
           Row({ label: '玻璃透明度', desc: '越低越透（能看见后面的壁纸）', disabled: !gOn, children: Slide({ min: 0, max: 100, step: 5, value: st.deskGlassOpacity ?? 55, fmt: (v) => v + '%', onChange: (v) => set('deskGlassOpacity', v) }) }),
           Row({ label: '玻璃色调', desc: '毛玻璃 tint 的颜色', disabled: !gOn, children: ColorRow({ value: st.deskGlassTint || '#0a0d16', onChange: (v) => set('deskGlassTint', v) }) }),
@@ -3896,7 +3896,8 @@ window.__ModuleLoader__.load({
           Row({ label: '　用户气泡颜色', disabled: !bOn, children: ColorRow({ value: st.deskBubbleMeTint || '#ffffff', onChange: (v) => set('deskBubbleMeTint', v) }) }),
           Row({ label: '助手气泡磨砂', desc: '助手回复的气泡框', disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleAiOpacity ?? 12, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleAiOpacity', v) }) }),
           Row({ label: '　助手气泡颜色', disabled: !bOn, children: ColorRow({ value: st.deskBubbleAiTint || '#ffffff', onChange: (v) => set('deskBubbleAiTint', v) }) }),
-          Row({ label: '侧栏磨砂', desc: '左侧栏，跟主聊天区拉开边界', disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleSideOpacity ?? 30, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleSideOpacity', v) }) }),
+          Row({ label: '侧栏模糊', desc: '侧栏单独的模糊（没动过就跟磨砂强度一致）', disabled: !bOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskBubbleSideBlur ?? st.deskBubbleBlur ?? 16, fmt: (v) => v + 'px', onChange: (v) => set('deskBubbleSideBlur', v) }) }),
+          Row({ label: '侧栏透明度', desc: '越低越透（跟主聊天区拉开边界）', disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleSideOpacity ?? 30, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleSideOpacity', v) }) }),
           Row({ label: '　侧栏颜色', disabled: !bOn, children: ColorRow({ value: st.deskBubbleSideTint || '#ffffff', onChange: (v) => set('deskBubbleSideTint', v) }) }),
           Row({ label: '新会话按钮磨砂', desc: '左上「新会话」按钮框，立体磨砂（颜色可跟侧栏一致）', disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleNewOpacity ?? 30, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleNewOpacity', v) }) }),
           Row({ label: '　新会话按钮颜色', disabled: !bOn, children: ColorRow({ value: st.deskBubbleNewTint || '#ffffff', onChange: (v) => set('deskBubbleNewTint', v) }) }),
@@ -4847,10 +4848,11 @@ window.__ModuleLoader__.load({
           const bw = Math.max(0, Math.min(3, Number(cfg.deskBubbleBorder) || 0))
           // 共用立体配方：外投影拉开层次，顶部内高光＋底部内暗影做"浮起磨砂盒"
           const box3d = 'box-shadow:0 ' + Math.round(depth / 2) + 'px ' + depth * 2 + 'px rgba(0,0,0,' + Math.min(0.45, 0.12 + depth / 60) + '),inset 0 1px 0 rgba(255,255,255,0.35),inset 0 -1px 1px rgba(0,0,0,0.25);' + (bw > 0 ? 'border:' + bw + 'px solid rgba(255,255,255,0.28) !important;' : '')
-          const frost = (opKey, tintKey, defOp) => {
+          const frost = (opKey, tintKey, defOp, blurOverride) => {
             const op = Math.max(0, Math.min(100, Number(cfg[opKey] ?? defOp) || 0)) / 100
             if (op <= 0) return null
-            return 'backdrop-filter:blur(' + blur + 'px) saturate(1.25);-webkit-backdrop-filter:blur(' + blur + 'px) saturate(1.25);background:' + hexToRgba(cfg[tintKey] || '#ffffff', op) + ' !important;' + box3d
+            const b = blurOverride ?? blur
+            return 'backdrop-filter:blur(' + b + 'px) saturate(1.25);-webkit-backdrop-filter:blur(' + b + 'px) saturate(1.25);background:' + hexToRgba(cfg[tintKey] || '#ffffff', op) + ' !important;' + box3d
           }
           const cBox = frost('deskBubbleComposerOpacity', 'deskBubbleComposerTint', 18)
           if (cBox) css += '[data-composer-card]{border-radius:18px !important;' + cBox + '}'
@@ -4858,7 +4860,8 @@ window.__ModuleLoader__.load({
           if (mBox) css += '[data-chat-flow-kind="user"] [class*="bubble"],[data-chat-flow-kind="steering"] [class*="bubble"]{border-radius:18px !important;' + mBox + '}'
           const aBox = frost('deskBubbleAiOpacity', 'deskBubbleAiTint', 12)
           if (aBox) css += '[data-chat-flow-kind="assistant-step"]{border-radius:16px;padding:10px 14px;' + aBox + '}'
-          sideFrost = frost('deskBubbleSideOpacity', 'deskBubbleSideTint', 30)
+          // 侧栏模糊独立（主人 m01205 定案）：没设置过就跟共用磨砂强度一致，玻璃不再盖侧栏
+          sideFrost = frost('deskBubbleSideOpacity', 'deskBubbleSideTint', 30, Math.max(0, Math.min(40, Number(cfg.deskBubbleSideBlur ?? blur) || 0)))
           newFrost = frost('deskBubbleNewOpacity', 'deskBubbleNewTint', 30)
         }
         // 会话头像：DSH 默认不渲染头像；消息行 .V4vHZW_flowItem 是 flex 顶对齐，用 ::before 注入头像作首个 flex 项
@@ -4926,13 +4929,6 @@ window.__ModuleLoader__.load({
             })
           }
         }
-        // 玻璃关闭时清掉上次玻璃写进内联的属性（只清带标记的，不碰侧霜自己写的样式）
-        if (!glass) document.querySelectorAll('[data-yache-glass]').forEach((el) => {
-          el.style.removeProperty('backdrop-filter')
-          el.style.removeProperty('-webkit-backdrop-filter')
-          el.style.removeProperty('background')
-          delete el.dataset.yacheGlass
-        })
         // 侧栏 3D 磨砂：官方构建里侧栏列类名含 sidebarCol（mP3x-q_sidebarCol）；找不到再按几何启发（左贴边＋高＋窄）从 newSession 锚点上爬
         if (sideFrost) {
           const opaqueIn = (el) => { const b = getComputedStyle(el).backgroundColor; return b && b !== 'rgba(0, 0, 0, 0)' && b !== 'transparent' }
@@ -4983,37 +4979,13 @@ window.__ModuleLoader__.load({
             }
           }
         }
-        // 玻璃三处统一：侧栏列＋顶栏（标题行+标签行的最外层容器）也糊同一份 blur/tint，
-        // 拖滑块整块桌面同步变；放在 sideFrost 之后＝玻璃在场时以玻璃滑块为准，不维护两套优先级
+        // 玻璃顶栏统一：顶栏（标题行+标签行的最外层容器）糊玻璃滑块那份 blur/tint。
+        // 侧栏不在这里——侧栏只归「侧栏模糊/侧栏透明度/侧栏颜色」三项独立设置管（主人 m01205 定案），
+        // 玻璃不再盖侧栏；想把整窗统一，把侧栏三项调成跟玻璃三项一致即可
         if (glass) {
           const gb = Math.max(0, Math.min(40, Number(cfg.deskGlassBlur) || 0))
           const go = Math.max(0, Math.min(100, Number(cfg.deskGlassOpacity) || 0)) / 100
           const gt = hexToRgba(cfg.deskGlassTint || '#0a0d16', go)
-          const applyGlass = (el) => {
-            if (!el) return
-            el.style.setProperty('backdrop-filter', 'blur(' + gb + 'px) saturate(1.2)', 'important')
-            el.style.setProperty('-webkit-backdrop-filter', 'blur(' + gb + 'px) saturate(1.2)', 'important')
-            el.style.setProperty('background', gt, 'important')
-            el.dataset.yacheGlass = '1'
-          }
-          // 侧栏列：与侧霜同判据（类名含 sidebarCol＋几何兜底），保证两条路径命中同一元素
-          let sbBox = null
-          document.querySelectorAll('[class*="sidebarCol"]').forEach((el) => {
-            const r = el.getBoundingClientRect()
-            if (!sbBox && r.left < 30 && r.height > 400 && r.width > 100 && r.width < 420) sbBox = el
-          })
-          if (!sbBox) {
-            document.querySelectorAll('[class*="newSession"], [class*="sessionRow"]').some((anchor) => {
-              let el = anchor
-              for (let i = 0; i < 12 && el && el !== document.body; i++) {
-                const r = el.getBoundingClientRect()
-                if (r.left < 30 && r.height > 400 && r.width > 100 && r.width < 420) { sbBox = el; return true }
-                el = el.parentElement
-              }
-              return false
-            })
-          }
-          applyGlass(sbBox)
           // 顶栏：不猜哪个容器在 painting——直接铺一块与顶栏同高的毛玻璃垫层（原 topBox 方案
           // 实测不生效：挑中的是无色层或实色层仍盖在上面）。垫层 z-index:-1＋DOM 顺序排在壁纸层
           // 之后＝只糊壁纸不糊按钮文字；顶栏带内实色背景在这里打透，垫层从缝里透出来
@@ -5065,7 +5037,7 @@ window.__ModuleLoader__.load({
         // 调试徽标已摘除：清掉可能残留的旧徽标元素
         const oldDbg = document.getElementById('yache-desk-debug')
         if (oldDbg) oldDbg.remove()
-      }, [cfg.deskWallpaperEnabled, cfg.deskWallpaperImage, cfg.deskWallpaperBlur, cfg.deskWallpaperScrim, cfg.deskGlassEnabled, cfg.deskGlassBlur, cfg.deskGlassOpacity, cfg.deskGlassTint, cfg.deskBubbleEnabled, cfg.deskBubbleBlur, cfg.deskBubbleDepth, cfg.deskBubbleBorder, cfg.deskBubbleComposerOpacity, cfg.deskBubbleComposerTint, cfg.deskBubbleMeOpacity, cfg.deskBubbleMeTint, cfg.deskBubbleAiOpacity, cfg.deskBubbleAiTint, cfg.deskBubbleSideOpacity, cfg.deskBubbleSideTint, cfg.deskBubbleNewOpacity, cfg.deskBubbleNewTint, cfg.deskAvatarEnabled, cfg.deskAvatarMe, cfg.deskAvatarAssistant, cfg.deskAvatarSize, cfg.deskAvatarRadius])
+      }, [cfg.deskWallpaperEnabled, cfg.deskWallpaperImage, cfg.deskWallpaperBlur, cfg.deskWallpaperScrim, cfg.deskGlassEnabled, cfg.deskGlassBlur, cfg.deskGlassOpacity, cfg.deskGlassTint, cfg.deskBubbleEnabled, cfg.deskBubbleBlur, cfg.deskBubbleDepth, cfg.deskBubbleBorder, cfg.deskBubbleComposerOpacity, cfg.deskBubbleComposerTint, cfg.deskBubbleMeOpacity, cfg.deskBubbleMeTint, cfg.deskBubbleAiOpacity, cfg.deskBubbleAiTint, cfg.deskBubbleSideBlur, cfg.deskBubbleSideOpacity, cfg.deskBubbleSideTint, cfg.deskBubbleNewOpacity, cfg.deskBubbleNewTint, cfg.deskAvatarEnabled, cfg.deskAvatarMe, cfg.deskAvatarAssistant, cfg.deskAvatarSize, cfg.deskAvatarRadius])
       return null
     }
 

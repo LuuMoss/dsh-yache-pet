@@ -564,7 +564,7 @@ const SETTINGS_KEYS = [
   'deskGlassEnabled', 'deskGlassBlur', 'deskGlassOpacity', 'deskGlassTint',
   'deskBubbleEnabled', 'deskBubbleBlur', 'deskBubbleDepth', 'deskBubbleBorder',
   'deskBubbleComposerOpacity', 'deskBubbleComposerTint', 'deskBubbleMeOpacity', 'deskBubbleMeTint',
-  'deskBubbleAiOpacity', 'deskBubbleAiTint', 'deskBubbleSideOpacity', 'deskBubbleSideTint',
+  'deskBubbleAiOpacity', 'deskBubbleAiTint', 'deskBubbleSideBlur', 'deskBubbleSideOpacity', 'deskBubbleSideTint',
   'deskBubbleNewOpacity', 'deskBubbleNewTint',
   'deskAvatarEnabled', 'deskAvatarMe', 'deskAvatarAssistant', 'deskAvatarSize', 'deskAvatarRadius', 'deskAvatarFit',
 ]
@@ -2252,6 +2252,8 @@ export function apply(ctx, config) {
                 deskBubbleMeTint: String(config?.deskBubbleMeTint || '#ffffff'),
                 deskBubbleAiOpacity: cfgNow(config?.deskBubbleAiOpacity, 12),
                 deskBubbleAiTint: String(config?.deskBubbleAiTint || '#ffffff'),
+                // 侧栏模糊独立（主人 m01205 定案）：没设置过就跟共用的磨砂强度一致，老用户外观不变
+                deskBubbleSideBlur: cfgNow(config?.deskBubbleSideBlur, cfgNow(config?.deskBubbleBlur, 16)),
                 deskBubbleSideOpacity: cfgNow(config?.deskBubbleSideOpacity, 30),
                 deskBubbleSideTint: String(config?.deskBubbleSideTint || '#ffffff'),
                 deskBubbleNewOpacity: cfgNow(config?.deskBubbleNewOpacity, 30),

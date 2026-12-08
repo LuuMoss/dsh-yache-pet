@@ -3,6 +3,14 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.1.2] — 2026-12-09 (pre-release, not yet published)
+
+### Added
+- **Independent sidebar frost controls**: the left sidebar now has its own three settings — sidebar blur / sidebar opacity / sidebar color — instead of being overridden by the unified window-glass slider. Unset sidebar blur inherits the shared frost strength, so existing setups keep looking identical.
+
+### Changed
+- Renamed the desktop-appearance row "侧栏磨砂" to "侧栏透明度": the row is an opacity slider, and the new name says what it does (it now pairs with sidebar blur / sidebar color, mirroring the glass trio).
+- Glass row description updated to point at the sidebar's three independent controls.
 ## [0.1.1] — 2026-12-09 (pre-release, not yet published)
 
 ### Changed

@@ -1,5 +1,5 @@
 {
-  "version": "0.1.1",
-  "notes": "顶栏与桌宠毛玻璃外观统一（冷启动自动重试）；「LLM 现编台词」更名「碎碎念」。",
-  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.1"
+  "version": "0.1.2",
+  "notes": "侧栏三项（模糊/透明度/颜色）独立于整体玻璃；「侧栏磨砂」更名「侧栏透明度」。",
+  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.2"
 }

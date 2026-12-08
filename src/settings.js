@@ -176,7 +176,7 @@ export const Config = Schema.object({
   deskGlassBlur: Schema.number().min(0).max(40).default(14).description('玻璃模糊 px'),
   deskGlassOpacity: Schema.number().min(0).max(100).default(55).description('玻璃不透明度 %（越低越透）'),
   deskGlassTint: Schema.string().default('#0a0d16').description('玻璃色调（十六进制）'),
-  // ②.5 消息 3D 磨砂：四处关键面各自独立的透明深浅＋颜色，模糊/立体/描边共用
+  // ②.5 消息 3D 磨砂：四处关键面各自独立的透明深浅＋颜色，模糊/立体/描边共用；侧栏模糊单独独立（主人 m01205 定案）
   deskBubbleEnabled: Schema.boolean().default(false).description('消息 3D 磨砂总开关'),
   deskBubbleBlur: Schema.number().min(0).max(40).default(16).description('磨砂模糊 px（四处共用）'),
   deskBubbleDepth: Schema.number().min(0).max(30).default(14).description('磨砂立体深度（四处共用）'),
@@ -187,8 +187,9 @@ export const Config = Schema.object({
   deskBubbleMeTint: Schema.string().default('#ffffff').description('用户气泡磨砂颜色'),
   deskBubbleAiOpacity: Schema.number().min(0).max(100).default(12).description('助手气泡磨砂浓度 %'),
   deskBubbleAiTint: Schema.string().default('#ffffff').description('助手气泡磨砂颜色'),
-  deskBubbleSideOpacity: Schema.number().min(0).max(100).default(30).description('侧栏磨砂浓度 %'),
-  deskBubbleSideTint: Schema.string().default('#ffffff').description('侧栏磨砂颜色'),
+  deskBubbleSideBlur: Schema.number().min(0).max(40).description('侧栏模糊 px（没动过就跟磨砂强度一致）'),
+  deskBubbleSideOpacity: Schema.number().min(0).max(100).default(30).description('侧栏透明度 %'),
+  deskBubbleSideTint: Schema.string().default('#ffffff').description('侧栏颜色'),
   deskBubbleNewOpacity: Schema.number().min(0).max(100).default(30).description('新会话按钮磨砂浓度 %（0=不磨砂）'),
   deskBubbleNewTint: Schema.string().default('#ffffff').description('新会话按钮磨砂颜色'),
   // ③ 会话头像：替换 DSH 对话里的头像（GIF 自动取静态首帧）
