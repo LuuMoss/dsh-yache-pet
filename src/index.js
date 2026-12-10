@@ -930,6 +930,85 @@ function cleanupTargets(cfg) {
     { label: '引擎 venv', path: join(p.base, '.venv'), bytes: du(join(p.base, '.venv')) },
   ]
 }
+// —— 卸载延时复核（为什么必须延时：见 apply 里 dispose 那段注释的「事故修正二」）——
+const CLEANUP_POLL_MS = 10000
+const CLEANUP_WAIT_MS = 30 * 60 * 1000
+const PKG_DIR = resolve(HERE, '..')
+// 谁删了什么，一律往系统临时目录 yache-cleanup.log 落一行，事后可查是谁删的。
+function cleanupStamp(msg) {
+  try {
+    appendFileSync(join(process.env.TEMP || join(homedir(), 'AppData', 'Local', 'Temp'), 'yache-cleanup.log'), new Date().toISOString() + '  ' + msg + '\n')
+  } catch {}
+}
+// 配置插件清单里是否有本插件：id / name / moduleName / patchId 都比一遍，兼容 "include:" 前缀。
+function listedIn(list) {
+  const mine = (v) => {
+    const s = String(v || '')
+    return s === PKG.name || s === 'include:' + PKG.name || s.endsWith('/' + PKG.name)
+  }
+  return list.some((e) => mine(e?.options?.id) || mine(e?.name) || mine(e?.options?.moduleName) || mine(e?.options?.patchId))
+}
+// 官方 pnpm 装卸在跑的标志：<profile>\.plugin-manager\run.json（dsh-plugin-manager operations.ts:214 写、:581 删）。
+// profile 定位两条路：先认官方注入的 DSH_PROFILE_DIR，拿不到就从包目录反推
+// （官方装法下 PKG_DIR = <profile>\node_modules\<包名>，上两级就是 profile）。
+// 两条路都不认「跑过 pnpm」才算没在跑；判据读不动一律当还在跑——宁可漏删不可误删。
+function pnpmBusy() {
+  const dir = String(process.env.DSH_PROFILE_DIR || '').trim() || resolve(PKG_DIR, '..', '..')
+  return existsSync(join(dir, '.plugin-manager', 'run.json'))
+}
+function pendingCleanupFile(cfg) {
+  return join(ttsPaths(cfg).home, 'uninstall-pending.json')
+}
+// 插件又跑起来了（=更新装回来了）就把上一轮的待清理标记抹掉，不留脏标记。
+function clearPendingCleanup(cfg) {
+  try {
+    if (existsSync(pendingCleanupFile(cfg))) unlinkSync(pendingCleanupFile(cfg))
+  } catch {}
+}
+// 判定为卸载后不当场删：先落 pending 标记（进程中途重启也不丢这条线索），
+// 再每 10 秒后台复核一次，最多 30 分钟；三条判据同时成立（清单没有我们、pnpm 不在跑、包目录已消失）才真删。
+// 任一时刻读不动清单 → 一律当「还在」继续等；超时也保留依赖不删（留 1.6GB 垃圾，好过误删让用户重下）。
+function watchUninstall(ctx, cfg) {
+  const targets = cleanupTargets(cfg)
+  const file = pendingCleanupFile(cfg)
+  try {
+    mkdirSync(ttsPaths(cfg).home, { recursive: true })
+    writeJsonSafe(file, { at: new Date().toISOString(), targets: targets.map((t) => t.path) })
+  } catch {}
+  const deadline = Date.now() + CLEANUP_WAIT_MS
+  const tick = () => {
+    let gone = false
+    try {
+      const editor = ctx.get('configEditor')
+      const list = editor && typeof editor.entries === 'function' ? editor.entries() : null
+      const back = Array.isArray(list) && list.length > 0 && listedIn(list)
+      gone = !back && !pnpmBusy() && !existsSync(PKG_DIR)
+    } catch {
+      gone = false
+    }
+    if (!gone) {
+      if (Date.now() < deadline) setTimeout(tick, CLEANUP_POLL_MS).unref()
+      else cleanupStamp('延时复核超时（' + Math.round(CLEANUP_WAIT_MS / 60000) + ' 分钟），保留依赖不删：' + file)
+      return
+    }
+    for (const t of targets) {
+      try {
+        if (existsSync(t.path)) {
+          rmSync(t.path, { recursive: true, force: true })
+          cleanupStamp('已删 ' + t.label + '：' + t.path)
+        }
+      } catch (err) {
+        cleanupStamp('删除失败 ' + t.path + '：' + String(err?.message || err))
+      }
+    }
+    try {
+      if (existsSync(file)) unlinkSync(file)
+    } catch {}
+    cleanupStamp('复核确认已卸载，依赖清理完成')
+  }
+  cleanupStamp('判定为已卸载，转入延时复核（' + CLEANUP_POLL_MS / 1000 + 's 一次，上限 ' + Math.round(CLEANUP_WAIT_MS / 60000) + ' 分钟）：' + targets.map((t) => t.path).join(' | '))
+  setTimeout(tick, CLEANUP_POLL_MS).unref()
+}
 // spawn worker 的环境（dsh_worker.py 全 env 驱动：embed/venv 两种形态都钉死路径，不猜）。
 function ttsEngineEnv(cfg, p) {
   const env = { ...process.env }
@@ -1396,6 +1475,8 @@ const STT_OFF = 'DSH 的「语音输入」没启用：去 DSH 设置 →「实�
 
 export function apply(ctx, config) {
   if (config?.enabled === false) return
+  // 插件能跑起来就说明没被卸载：把上一轮 dispose 留下的待清理标记抹掉（更新场景每次都走到）。
+  clearPendingCleanup(config)
 
   // 一次性迁移：老版本的壁纸/头像把整张图存成 data URI 塞进配置（cordis.patch.yml 实测被撑到 2.2MB，
   // GET /config 每次回 2.3MB）。这里把它们落成 ~/.dsh/yache-pet/images/ 下的文件、配置只留文件名。
@@ -1769,40 +1850,24 @@ export function apply(ctx, config) {
     () => () => {
       ttsKill()
       // 卸载清理：dispose 在停用/重启/卸载都会触发，只有配置里本插件条目
-      // 整条没了（=卸载）才删插件装的依赖；停用只把 enabled 改 false、条目还在，重启条目也在→都跳过。
+      // 整条没了（=卸载）才清理插件自己装的依赖；停用只把 enabled 改 false、条目还在，重启条目也在→都跳过。
       // 拿不到 configEditor 或读不动→不确定→宁可漏删也不误删。只删 python 环境/GPU 包/引擎 venv。
-      //  事故修正：整机重启时 entries() 已经读不到/为空，旧写法把「读不到」当成「条目没了」，
+      // 事故修正一：整机重启时 entries() 已经读不到/为空，旧写法把「读不到」当成「条目没了」，
       // 21:41:18 一把 rmSync 掉用户 tts-lab 里的 qwen3-tts-1.7b\.venv，克隆嗓当场回退机器人嗓。
-      // 现规则：①条目比对放宽（id / name / moduleName / patchId，兼容 include: 前缀）；
-      // ②读不到、抛错、或 entries() 返回空数组——一律**不删**，只有明确读到非空清单且里面确实没有本插件才删；
-      // ③真删了就往系统临时目录 yache-cleanup.log 落一行日志，事后可查是谁删的。
+      // 规则①②：条目比对放宽（id / name / moduleName / patchId，兼容 include: 前缀）；
+      // 读不到、抛错、或 entries() 返回空数组——一律不删，只有明确读到非空清单且里面确实没有本插件才动手。
+      // 事故修正二（2026-12-10 查官方源码定案）：官方市场「更新」在有 hmr 时走**先卸后装**
+      // （dsh-plugin-manager src\index.ts:785-789 removeBundle → installBundle），removeBundle 里
+      // :1159-1161 先 selectBundle(false) + reload，那一刻 dispose 触发、清单里也没有本插件——
+      // 当场删会把 python 环境 + GPU 加速包（1.5GB）+ 引擎 venv 一起删掉，用户更新完必须回设置页重下。
+      // 规则③：判定为卸载后不当场删，交给 watchUninstall 延时复核（慢网/断网/回滚都不误删）。
       try {
         const editor = ctx.get('configEditor')
         if (!editor || typeof editor.entries !== 'function') return
         const list = editor.entries()
         if (!Array.isArray(list) || list.length === 0) return // 读不到/时序空表：不确定，别删
-        const mine = (v) => {
-          const s = String(v || '')
-          return s === PKG.name || s === 'include:' + PKG.name || s.endsWith('/' + PKG.name)
-        }
-        if (list.some((e) => mine(e?.options?.id) || mine(e?.name) || mine(e?.options?.moduleName) || mine(e?.options?.patchId))) return
-        const stamp = (msg) => {
-          if (!DEBUG_LOG) return
-          try {
-            appendFileSync(join(process.env.TEMP || join(homedir(), 'AppData', 'Local', 'Temp'), 'yache-cleanup.log'), new Date().toISOString() + '  ' + msg + '\n')
-          } catch {}
-        }
-        stamp('判定为已卸载（读到 ' + list.length + ' 条插件条目，里面没有本插件），开始清理：' + cleanupTargets(config).map((t) => t.path).join(' | '))
-        for (const t of cleanupTargets(config)) {
-          try {
-            if (existsSync(t.path)) {
-              rmSync(t.path, { recursive: true, force: true })
-              stamp('已删 ' + t.label + '：' + t.path)
-            }
-          } catch (err) {
-            stamp('删除失败 ' + t.path + '：' + String(err?.message || err))
-          }
-        }
+        if (listedIn(list)) return
+        watchUninstall(ctx, config)
       } catch {}
     },
     'dsh-yache-pet: tts child + uninstall cleanup',

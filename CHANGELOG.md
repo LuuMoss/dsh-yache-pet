@@ -3,7 +3,12 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
-## [0.1.3] — 2026-12-09 (pre-release, not yet published)
+## [0.1.4] — 2026-12-10 (pre-release, not yet published)
+
+### Fixed
+- **Polyphonic Chinese characters now read correctly**: the 196-entry polyphone table was ported into `engine/dsh_worker.py` and wired into the normalization chain, so 重新 reads *cháoxīn*-style (chóng), 银行→háng, 重量→zhòng, 更新→gēng, 处理→chǔ and the rest land on the right tone instead of the default reading.
+- **Spoken time / grouped numbers / units**: `9:05` used to come out as “九:05” because the time regex required a word boundary that CJK text never provides — now bounded by digits instead, zero-padded to 九点零五分 (and `21:47:09` → 二十一点四十七分零九秒). Thousands separators are consumed as one number (`37,652万元` → 三万七千六百五十二万元), unit suffixes (km / kg / m / ml / l, case-insensitive) read as units, and `3.7%` becomes 百分之3.7 before digit expansion.
+- **Market updates no longer delete downloaded dependencies**: the official plugin manager updates a bundle by removing it first and installing the new version afterwards, and that removal fires the plugin's dispose hook while the config still lists no entry — the old code deleted the engine runtime right there, so every update threw away the embedded Python environment, the ~1.5 GB CUDA acceleration pack and the engine venv, forcing a re-download from the settings page. Removal is now confirmed by a delayed re-check (every 10 s, up to 30 minutes) that only deletes when the plugin is absent from the config list, no `pnpm` run is in flight (`.plugin-manager/run.json`) and the package directory is gone; a pending marker plus a clean-up on next start keep slow, offline or rolled-back updates from wiping anything. The profile directory behind that re-check is now derived from the package location (`<profile>/node_modules/<package>`) whenever the host did not export `DSH_PROFILE_DIR`, so a genuine uninstall is still detected rather than waiting out the 30-minute timeout and silently leaving the ~1.6 GB download behind.
 
 ### Added
 - **Admission fence on all plugin HTTP routes**: every request under the plugin's route prefix now passes the host's per-request check — anonymous requests get 401, foreign-origin requests without a session cookie get 403 (same wiring as the official open-in-app route). The standalone mini window warms a session cookie via a launch-token URL, then loads its page from the plugin's own `/page` route (same origin as its API); if the cookie can't be obtained it falls back to `loadFile`, degrading gracefully instead of crashing.

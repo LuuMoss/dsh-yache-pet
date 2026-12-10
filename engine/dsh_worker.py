@@ -126,7 +126,23 @@ def _cjk_adjacent(text, start, end):
     return bool((left and _CJK_RE.match(left[-1])) or (right and _CJK_RE.match(right[0])))
 
 
+# 千分位（37,652）：汉字语境下当整数值读成「三万七千六百五十二」，
+# 别让它退化成「三十七,六百五十二」——逗号必须先在这里吃掉。
+_GROUPED_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?")
+
+
 def normalize_numbers(text):
+    def grouped(m):
+        if not _cjk_adjacent(text, m.start(), m.end()):
+            return m.group(0)  # 英文语境保留 37,652 原样，模型自己念
+        tok = m.group(0).replace(",", "")
+        if "." in tok:
+            a, b = tok.split(".", 1)
+            return _int_to_cn(int(a)) + "点" + _per_digit(b)
+        return _int_to_cn(int(tok))
+
+    text = _GROUPED_RE.sub(grouped, text)
+
     def repl(m):
         if not _cjk_adjacent(text, m.start(), m.end()):
             return m.group(0)  # 拉丁语境：模型自己会念英文数字，别注入汉字
@@ -143,19 +159,34 @@ def normalize_numbers(text):
     return _NUM_RE.sub(repl, text)
 
 
-_UNIT_MAP = {"ms": "毫秒", "min": "分钟", "s": "秒", "h": "小时"}
-_UNIT_RE = re.compile(r"(\d+)(ms|min|s|h)(?![a-zA-Z])")
+_UNIT_MAP = {"ms": "毫秒", "min": "分钟", "s": "秒", "h": "小时",
+             "km": "公里", "kg": "千克", "m": "米",
+             "ml": "毫升", "l": "升"}
+# g/t 故意不收：「5G 网络」「3T 硬盘」会被读成 5 克 / 3 吨，得不偿失。
+_UNIT_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|min|ml|km|kg|m|l|s|h)(?![a-zA-Z])", re.I)
+# 百分号：中文读法是「百分之三点七」，得把百分号挪到数字前面；
+# 这里只挪不换算，数字由后面的 normalize_numbers 变汉字。
+_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 
 
 def normalize_units(text):
     def repl(m):
         if not _cjk_adjacent(text, m.start(), m.end()):
             return m.group(0)
-        return m.group(1) + _UNIT_MAP[m.group(2)]
+        return m.group(1) + _UNIT_MAP[m.group(2).lower()]
+
+    def pct(m):
+        if not _cjk_adjacent(text, m.start(), m.end()):
+            return m.group(0)
+        return "百分之" + m.group(1)
+
+    text = _PCT_RE.sub(pct, text)
     return _UNIT_RE.sub(repl, text)
 
 
-_TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b(?::(\d{2})\b)?")
+# 不用 \b：Python 的 \w 含汉字，「在9:05」这种紧贴中文的写法 \\b 直接不匹配，
+# 时间点就漏成「九:05」。改成前后非数字/冒号的断言。
+_TIME_RE = re.compile(r"(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])")
 
 
 def _hour_cn(h):
@@ -198,8 +229,9 @@ def normalize_times(text):
         if mm == 0:
             s += "零分" if ss else "整"
         else:
-            s += _int_to_cn(mm) + "分"
-        if ss is not None and ss != 0: s += _int_to_cn(ss) + "秒"
+            s += ("零" if mm < 10 else "") + _int_to_cn(mm) + "分"
+        if ss is not None and ss != 0:
+            s += ("零" if ss < 10 else "") + _int_to_cn(ss) + "秒"
         return s
     return _TIME_RE.sub(repl, text)
 
@@ -222,8 +254,244 @@ def normalize_symbols(text):
     return text.strip()
 
 
+# ---------------------------------------------------------------------------
+# 多音字纠音（196 条，承自小米 OmniVoice 时代主人逐条纠正的库；载体从
+# 「大写拼音+调号」换成 Qwen3-TTS 实测认的「小写带调拼音」——12-10 E:\tmp\poly_probe
+# 实测：大写 CHONG2 被当字母念（时长 +56%），小写 chóng 正常）。
+# 顺序敏感：必须排在 normalize_numbers 之后——数字归一化会造出「三十八行」这类词，
+# 先成形再纠音。表内长词在前、单字兜底在后（自上而下 replace）。
+# ---------------------------------------------------------------------------
+
+_POLYPHONES = [
+        ("三十八行", "三十八háng"),
+        ("长上下文", "cháng上下文"),
+        ("代码行", "代码háng"),
+        ("第三行", "第三háng"),
+        ("第二行", "第二háng"),
+        ("长任务", "cháng任务"),
+        ("长文件", "cháng文件"),
+        ("长直", "cháng直"),
+        ("一行", "一háng"),
+        ("三行", "三háng"),
+        ("两行", "两háng"),
+        ("进行", "进xíng"),
+        ("并行", "并xíng"),
+        ("行为", "xíng为"),
+        ("行动", "xíng动"),
+        ("重估", "chóng估"),
+        ("重做", "chóng做"),
+        ("重写", "chóng写"),
+        ("重放", "chóng放"),
+        ("重来", "chóng来"),
+        ("重构", "chóng构"),
+        ("重样", "chóng样"),
+        ("重算", "chóng算"),
+        ("重编译", "chóng编译"),
+        ("重编", "chóng编"),
+        # 重装二声只保留具体组合(重装系统/重装软件等,见下方"重装"区);
+        # 裸"重装"(军事重装旅/重装合成旅)须落到 ZHONG4 四声兜底, 故不在此加裸"重装"
+        ("重核", "chóng核"),
+        ("重试", "chóng试"),
+        ("重跑", "chóng跑"),
+        ("重拉", "chóng拉"),
+        ("这行", "这háng"),
+        # 口语里"行"读 xíng(可以/能干/动作)的常用短语,须排在通用"行→HANG2"之前优先匹配;
+        # 写法:把"行"字本身替换成 XING2(别保留裸"行"字,否则被通用规则二次读成 háng)
+        ("行不行", "xíng不xíng"),
+        ("就行", "就xíng"),
+        ("不行", "不xíng"),
+        ("得行", "得xíng"),
+        ("都行", "都xíng"),
+        ("行吧", "xíng吧"),
+        ("行吗", "xíng吗"),
+        ("不太行", "不太xíng"),  # 09-21 主人纠正: 不太行(=不太可以)的"行"=xíng二声
+        ("行不", "xíng不"),  # 09-30 主人纠正: "行不?"(=行不行,可以/能干)的"行"=xíng二声
+        # 补充(09-17 主人纠正): 去重=chóng、运行=xíng; 须排在通用"行→HANG2"兜底之前
+        ("去重", "去chóng"),
+        ("运行", "运xíng"),
+        # 补充(09-18 主人纠正): 上行/下行=xíng(股市涨跌方向), 须排在通用"行→HANG2"兜底之前
+        ("上行", "上xíng"),
+        ("下行", "下xíng"),
+        # 补充(09-20 主人纠正): 可行/执行=xíng(可行性/执行=动作义), 须排在通用"行→HANG2"兜底之前
+        ("可行", "可xíng"),
+        ("执行", "执xíng"),
+        # 补充(09-20 排查高频多音字,OmniVoice 易错):
+        #   应用=应yìng四声 / 处理=处chǔ三声 / 调试·调整·调节=调tiáo二声
+        #   更新·更换=更gēng一声 / 间隔=间jiàn四声
+        ("应用", "yìng用"),
+        ("处理", "chǔ理"),
+        ("调试", "tiáo试"),
+        ("调整", "tiáo整"),
+        ("调节", "tiáo节"),
+        ("更新", "gēng新"),
+        ("更换", "gēng换"),
+        ("间隔", "jiàn隔"),
+        ("重新", "chóng新"),
+        ("重建", "chóng建"),  # 09-21 主人纠正: 重建(再建一次)=chóng二声
+        ("重测", "chóng测"),  # 09-21 主人纠正: 重测(再测一次)=chóng二声
+        ("重组", "chóng组"),  # 09-22 主人纠正: 重组(重新组合)=chóng二声
+        ("重启", "chóng启"),
+        ("重编译", "chóng编译"),  # 09-22 主人纠正: 重编译(再编译一次)=chóng二声
+        ("重下", "chóng下"),  # 09-22 主人纠正: 重下(重新下载)=chóng二声
+        ("重进", "chóng进"),
+        ("重考", "chóng考"),
+        ("重庆", "chóng庆"),
+        ("重温", "chóng温"),
+        ("重燃", "chóng燃"),
+        ("重头", "chóng头"),
+        ("重配", "chóng配"),
+        ("重拍", "chóng拍"),
+        ("重安", "chóng安"),
+        ("重生", "chóng生"),
+        ("重设", "chóng设"),
+        ("重叠", "chóng叠"),
+        ("双重", "双chóng"),
+        ("多重", "多chóng"),
+        ("重读", "chóng读"),
+        ("重返", "chóng返"),
+        ("重逢", "chóng逢"),
+        ("重合", "chóng合"),
+        ("重回", "chóng回"),
+        ("重了", "chóng了"),
+        ("重练", "chóng练"),
+        ("重置", "chóng置"),
+        ("重弄", "chóng弄"),
+        ("重名", "chóng名"),
+        ("重买", "chóng买"),
+        ("重播", "chóng播"),
+        ("重报", "chóng报"),
+
+        ("重复", "chóng复"),
+        ("调研", "diào研"),
+        # 量: 成交量/放量/量能/缩量 = liàng四声(股票高频,OmniVoice 易读 liáng);
+        # 播报里 liáng(测量/量体温)极少, 单字兜底安全
+        ("量", "liàng"),
+        # 重装: 词级歧义——"重装系统/重装软件"(重新安装)= chóng二声, 须排在单字兜底之前;
+        # 军事"重装旅/重装合成旅"等无专门条目 → 落到下面"重"ZHONG4兜底 = 四声, 正确
+        ("重装系统", "chóng装系统"),
+        ("重装软件", "chóng装软件"),
+        ("重装驱动", "chóng装驱动"),
+        ("重装电脑", "chóng装电脑"),
+        # 09-23 主人纠正: 军事"重装旅/重装合成旅"=重型装备旅, "重"读 zhòng四声,
+        # 必须排在裸"重装"二声之前(顺序replace长词先吃), 否则被裸"重装"吃成二声。
+        ("重装合成旅", "zhòng装合成旅"),
+        ("重装旅", "zhòng装旅"),
+        # 09-23 主人纠正: 裸"重装/重抓/重定向"读 chóng二声(重新安装/重新抓取/重新定向),
+        # 编程/股票语境里"重装"几乎都是 reinstall。
+        ("重装", "chóng装"),
+        ("重抓", "chóng抓"),
+        ("重定向", "chóng定向"),
+        # 重: zhòng 四声 = 重要/重量/严重/尊重/重装部队 (OmniVoice 易误读 zhǒng 三声)
+        ("重发", "chóng发"),
+        ("重连", "chóng连"),
+        ("重开", "chóng开"),
+        # 补充(09-21 主人纠正): 重开=chóng二声(重新开启)
+        ("重载", "chóng载"),
+        # ===== 09-22 主人补充: "行/形/刑"读 xing 二声的常见词(91个) =====
+        ("穿行", "穿xíng"),
+        ("践行", "践xíng"),
+        ("实行", "实xíng"),
+        ("试行", "试xíng"),
+        ("施行", "施xíng"),
+        ("直行", "直xíng"),
+        ("之行", "之xíng"),
+        ("无形", "无xíng"),
+        ("强行", "强xíng"),
+        ("情形", "情xíng"),
+        ("恶行", "恶xíng"),
+        ("同行", "同xíng"),
+        ("通行", "通xíng"),
+        ("推行", "推xíng"),
+        ("也行", "也xíng"),
+        ("隐形", "隐xíng"),
+        ("圆形", "圆xíng"),
+        ("我行", "我xíng"),
+        ("平行", "平xíng"),
+        ("品行", "品xíng"),
+        ("爬行", "爬xíng"),
+        ("阿行", "阿xíng"),
+        ("飞行", "飞xíng"),
+        ("发型", "发xíng"),
+        ("方形", "方xíng"),
+        ("发行", "发xíng"),
+        ("放行", "放xíng"),
+        ("风行", "风xíng"),
+        ("奉行", "奉xíng"),
+        ("更行", "更xíng"),
+        ("还行", "还xíng"),
+        ("弧形", "弧xíng"),
+        ("环形", "环xíng"),
+        ("航行", "航xíng"),
+        ("横行", "横xíng"),
+        ("举行", "举xíng"),
+        ("矩形", "矩xíng"),
+        ("畸形", "畸xíng"),
+        ("看行", "看xíng"),
+        ("开行", "开xíng"),
+        ("廓形", "廓xíng"),
+        ("苦行", "苦xíng"),
+        ("快行", "快xíng"),
+        ("刊行", "刊xíng"),
+        ("流行", "流xíng"),
+        ("旅行", "旅xíng"),
+        ("履行", "履xíng"),
+        ("另行", "另xíng"),
+        ("例行", "例xíng"),
+        ("力行", "力xíng"),
+        ("乐行", "乐xíng"),
+        ("陆行", "陆xíng"),
+        ("龙行", "龙xíng"),
+        ("立行", "立xíng"),
+        ("厉行", "厉xíng"),
+        ("朗行", "朗xíng"),
+        ("侣行", "侣xíng"),
+        ("真行", "真xíng"),
+        ("罪行", "罪xíng"),
+        ("暂行", "暂xíng"),
+        ("再行", "再xíng"),
+        ("字形", "字xíng"),
+        ("智行", "智xíng"),
+        ("知行", "知xíng"),
+        ("现行", "现xíng"),
+        ("先行", "先xíng"),
+        ("限行", "限xíng"),
+        ("修行", "修xíng"),
+        ("行行", "xíngxíng"),
+        ("行星", "xíng星"),
+        ("西行", "西xíng"),
+        ("行刑", "xíngxíng"),
+        ("才行", "才xíng"),
+        ("出行", "出xíng"),
+        ("成行", "成xíng"),
+        ("操行", "操xíng"),
+        ("畅行", "畅xíng"),
+        ("串行", "串xíng"),
+        ("步行", "步xíng"),
+        ("必行", "必xíng"),
+        ("北行", "北xíng"),
+        ("暴行", "暴xíng"),
+        ("跛行", "跛xíng"),
+        ("你行", "你xíng"),
+        ("能行", "能xíng"),
+        ("逆行", "逆xíng"),
+        ("难行", "难xíng"),
+        ("拟行", "拟xíng"),
+        ("年行", "年xíng"),
+        ("慢行", "慢xíng"),
+        ("迷行", "迷xíng"),
+        ("行", "háng"),
+        ("重", "zhòng"),  # 09-23: 裸"重"兜底四声(重要/重量/严重/重装旅); 二声组合词已在上方
+]
+
+
+def normalize_polyphones(text):
+    for _w, _p in _POLYPHONES:
+        text = text.replace(_w, _p)
+    return text
+
+
 def normalize_all(text):
-    return normalize_numbers(normalize_units(normalize_times(normalize_symbols(text))))
+    return normalize_polyphones(normalize_numbers(normalize_units(normalize_times(normalize_symbols(text)))))
 
 
 # ---------------------------------------------------------------------------
