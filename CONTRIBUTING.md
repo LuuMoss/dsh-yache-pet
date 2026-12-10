@@ -20,4 +20,4 @@ Thanks for helping make Yache better!
 - User-visible strings live in `locale/`; keep Chinese first.
 - One stable code path per feature — no parallel fallback chains.
 
-By contributing you agree your contributions are licensed under the repository's Apache-2.0 license.
+By contributing you agree your contributions are licensed under the repository's MIT license.
