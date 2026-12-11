@@ -4864,8 +4864,13 @@ window.__ModuleLoader__.load({
           const av = 'content:"";display:block;width:' + size + 'px;height:' + size + 'px;border-radius:' + radius + 'px;background-size:' + (cfg.deskAvatarFit === 'contain' ? 'contain' : 'cover') + ';background-position:center;background-repeat:no-repeat;margin-bottom:6px;'
           // flow-kind 实测取值：user/turn-process/context/assistant-step/tool-call/turn-tail/steering。
           // 用户消息＝user；助手回复＝assistant-step（原先猜的 turn-process 是思考过程行，不是助手正文，故改）。
-          if (cfg.deskAvatarMe) css += '[data-chat-flow-kind="user"]::before,[data-chat-flow-kind="steering"]::before{background-image:url("' + imgSrc(cfg.deskAvatarMe) + '");' + av + 'margin-left:auto;}'
-          if (cfg.deskAvatarAssistant) css += '[data-chat-flow-kind="assistant-step"]::before{background-image:url("' + imgSrc(cfg.deskAvatarAssistant) + '");' + av + '}'
+          // 主人 m02537 定案：用户侧也悬到气泡外（右侧），跟助手侧对称——两边都是行顶同一水平线。
+          // 行左右 gutter 均 ~84px（探针 m02503：行 364..1305，滚动区 280..1390），放得下。
+          if (cfg.deskAvatarMe) css += '[data-chat-flow-kind="user"],[data-chat-flow-kind="steering"]{position:relative;}[data-chat-flow-kind="user"]::before,[data-chat-flow-kind="steering"]::before{background-image:url("' + imgSrc(cfg.deskAvatarMe) + '");' + av + 'position:absolute;right:-' + (size + 12) + 'px;top:0;margin-bottom:0;}'
+          // 主人 m02490 定案：助手头像挪出气泡外左侧，跟用户侧（气泡外右上）对称。
+          // 气泡背景就在 flowItem 本层（截图实锤头像被包进紫框），::before 改 absolute 负左偏移
+          // 悬到行外 gutter（探针 m02503：行左边距 ~84px，64px 头像＋12 间隙放得下）。
+          if (cfg.deskAvatarAssistant) css += '[data-chat-flow-kind="assistant-step"]{position:relative;}[data-chat-flow-kind="assistant-step"]::before{background-image:url("' + imgSrc(cfg.deskAvatarAssistant) + '");' + av + 'position:absolute;left:-' + (size + 12) + 'px;top:0;margin-bottom:0;}'
         }
         styleEl.textContent = css
         // JS 兜底：类名哈希随 DSH 版本变，按位置＋尺寸启发式打透所有布局层（全部 !important 硬压 DSH 自带样式）
@@ -4900,14 +4905,24 @@ window.__ModuleLoader__.load({
         }
         // 新会话按钮磨砂：官方按钮是 6 层嵌套（Row/Button/Content/Label/Mask/Shortcut，类名见官方 bundle wtg9ga_newSession*），
         // 一条 CSS 规则会糊满每层成"套娃"。这里按面积挑出最大的那层糊磨砂，其余内层背景全打透——主人 m04194 定案：只套最外层大框。
-        if (newFrost) {
+        // 抽成 nfApply：拖宽/收起展开后 React 会重建按钮节点，inline 磨砂丢色（主人 m02340/m02358）——
+        // sideFrost 的 ResizeObserver 里也要重刷
+        const nfApply = () => {
           const nf = newFrost.replace(/;$/, '')
           const cands = [...document.querySelectorAll('[class*="newSession"]')]
-          let big = null
+          // 先擦干净再糊（m02459 两层框框残影真凶：早几轮宽度<340 时 big 选过 Row，拉宽后又选
+          // LabelMask，两次糊的 inline 都没清＝内外两层磨砂。removeProperty 只清 inline，官方类样式不动）
           cands.forEach((el) => {
-            const r = el.getBoundingClientRect()
-            if (r.width > 40 && r.height > 20 && (!big || r.width * r.height > big.getBoundingClientRect().width * big.getBoundingClientRect().height)) big = el
+            ;['border-radius', 'background', 'background-color', 'background-image', 'border', 'border-color', 'backdrop-filter', 'box-shadow'].forEach((p) => el.style.removeProperty(p))
           })
+          let big = null
+          // m02455 探针实锤选层错位：护栏写死 width<340，拉宽后真按钮 367 被踢出候选，
+          // 磨砂糊到了内层 LabelMask(304)——内外两套圆角边就是那"2 层框框"。
+          // 改成定位法不再猜尺寸：真按钮＝"新会话"文字标签最近的 newSession 祖先（永不错位）。
+          // 宽度>40 下限留着：排掉收起态顶栏 ⊕(28px) 和被压成 0 宽的收起态按钮
+          big = [...document.querySelectorAll('[class*="newSessionLabel"]')]
+            .map((l) => (l.parentElement && l.parentElement.closest('[class*="newSession"]')) || null)
+            .filter((e) => e && e.getBoundingClientRect().width > 40)[0] || null
           if (big) {
             big.style.setProperty('border-radius', '12px', 'important')
             nf.split(';').forEach((d) => {
@@ -4915,49 +4930,114 @@ window.__ModuleLoader__.load({
               if (i <= 0) return
               big.style.setProperty(d.slice(0, i).trim(), d.slice(i + 1).trim().replace(/\s*!important\s*$/i, ''), 'important')
             })
+            // 只打透跟大按钮嵌套的官方重复壳（祖先/后代）；顶栏收起态 ⊕ 也是 newSession 类，
+            // 之前一并被打透＝"官方 ⊕ 消失"的元凶（主人 m02108 官方原状图实锤），放过它（m02115）
             cands.forEach((el) => {
               if (el === big) return
+              if (!(big.contains(el) || el.contains(big))) return
               el.style.setProperty('background', 'transparent', 'important')
+              el.style.setProperty('background-image', 'none', 'important')
               el.style.setProperty('border-color', 'transparent', 'important')
             })
           }
         }
+        if (newFrost) nfApply()
         // 侧栏 3D 磨砂：官方构建里侧栏列类名含 sidebarCol（mP3x-q_sidebarCol）；找不到再按几何启发（左贴边＋高＋窄）从 newSession 锚点上爬
         if (sideFrost) {
-          const opaqueIn = (el) => { const b = getComputedStyle(el).backgroundColor; return b && b !== 'rgba(0, 0, 0, 0)' && b !== 'transparent' }
+          const opaqueIn = (el) => {
+            const s = getComputedStyle(el)
+            const b = s.backgroundColor
+            const bg = s.backgroundImage
+            return (b && b !== 'rgba(0, 0, 0, 0)' && b !== 'transparent') || (bg && bg !== 'none')
+          }
           // 盒＝侧栏列本体（官方类名含 sidebarCol；构建哈希会变故仍配几何兜底）。
           // 不能用「当前不透明」当判据：wall/glass 的 JS 兜底已经先把它打透了，再挑不透明层就永远找不到（磨砂整体失效的根因）。
+          // m02340/m02358 拖宽/收起展开后丢磨砂丢包边的总根因：React 重渲染把按钮和列的 DOM
+          // **重建**了——旧引用变孤儿节点，挂在旧节点上的 ResizeObserver 也白观测。懒稳一条路：
+          // findBox 每轮现找，整套糊法抽成 sideApply，800ms 轮询自愈（幂等，React 重建几次都不怕）
+          // findBox 每轮现找：React 重渲染换节点后旧 box 引用会变孤儿
           let box = null
-          document.querySelectorAll('[class*="sidebarCol"]').forEach((el) => {
-            const r = el.getBoundingClientRect()
-            if (!box && r.left < 30 && r.height > 400 && r.width > 100 && r.width < 420) box = el
-          })
-          if (!box) {
-            document.querySelectorAll('[class*="newSession"], [class*="sessionRow"]').some((anchor) => {
+          const findBox = () => {
+            let b = null
+            document.querySelectorAll('[class*="sidebarCol"]').forEach((el) => {
+              const r = el.getBoundingClientRect()
+              // 宽下限放宽到 0：收起态列宽只剩 3px（主人 m01893 实测），旧条件 >100 会让 box 找不到、
+              // 整套 narrow 修复（overflow visible＋摘 backdrop-filter＋按钮 fixed）根本没机会注册
+              if (!b && r.left < 30 && r.height > 400 && r.width < 420) b = el
+            })
+            if (b) return b
+            return [...document.querySelectorAll('[class*="newSession"], [class*="sessionRow"]')].map((anchor) => {
               let el = anchor
               for (let i = 0; i < 12 && el && el !== document.body; i++) {
                 const r = el.getBoundingClientRect()
-                if (r.left < 30 && r.height > 400 && r.width > 100 && r.width < 420) { box = el; return true }
+                if (r.left < 30 && r.height > 400 && r.width > 100 && r.width < 420) return el
                 el = el.parentElement
               }
-              return false
-            })
+              return null
+            }).find(Boolean) || null
           }
-          if (box) {
-            // 盒本体：四角统一圆角＋裁剪（不再加 margin——那圈外框主人看过说不要，m04272）
+          const sideApply = () => {
+            box = findBox()
+            if (!box) return
+            if (newFrost) nfApply()
+            // 主人 m02158 定案：磨砂层不再罩按钮/logo（box 顶边 y40 从按钮行 y47 之上起，把官方钮圈进盒里）。
+            // 磨砂整体挪到 ::before 伪层，top:97＝logoRow 底边（探针 m02151 实测 57+40）——按钮和鲸鱼
+            // 留在盒外顶栏区（它们本来就在官方顶栏，从没挪过），磨砂只糊 logo 以下的会话面板。React 零改动。
+            box.style.setProperty('position', 'relative', 'important')
             box.style.setProperty('border-radius', '14px', 'important')
-            box.style.setProperty('overflow', 'hidden', 'important')
+            box.style.setProperty('padding-top', '10px', 'important')
             box.style.removeProperty('margin')
             sideFrost.split(';').forEach((d) => {
               const i = d.indexOf(':')
-              if (i <= 0) return
-              box.style.setProperty(d.slice(0, i).trim(), d.slice(i + 1).trim().replace(/\s*!important\s*$/i, ''), 'important')
+              if (i > 0) box.style.removeProperty(d.slice(0, i).trim())
             })
+            box.style.removeProperty('background')
+            box.style.setProperty('overflow', 'hidden', 'important')
+            box.classList.add('yache-side-frost')
+            let sf = document.getElementById('yache-side-frost-css')
+            if (!sf) {
+              sf = document.createElement('style')
+              sf.id = 'yache-side-frost-css'
+              document.head.appendChild(sf)
+            }
+            // m02212：getBoundingClientRect().top 是视口坐标，::before 的 top 是**相对 box**——
+            // 必须减 box 自身偏移（整体下坠到按钮下沿的根因）。frostTop＝按钮顶−盒顶−12。
+            const br = box.getBoundingClientRect()
+            const nb = [...document.querySelectorAll('[class*="newSession"]')]
+              .map((e) => e.getBoundingClientRect())
+              .filter((r) => r.width > 40 && r.width < 340 && r.height > 20 && r.height < 90)
+              .sort((a, b) => b.width * b.height - a.width * a.height)[0]
+            const frostTop = nb && br.width > 100 ? Math.max(0, Math.round(nb.top - br.top) - 12) : 97
+            sf.textContent = '.yache-side-frost::before{content:"";position:absolute;left:0;right:0;top:' + frostTop + 'px;bottom:0;border-radius:14px;pointer-events:none;' + sideFrost + '}'
+            // 主人 m02252 批准：收起（栏宽<100）时"新会话"钮本尊 fixed 钉顶栏（⊟ 右边、菜单栏外）。
+            // m02244 探针：收起＝官方把栏压成宽 0，钮还在原位被 overflow 裁——fixed 跳出裁剪即可，零搬运。
+            const nbEl = [...document.querySelectorAll('[class*="newSession"]')].filter((e) => {
+              const r = e.getBoundingClientRect()
+              return r.width > 20 && r.width < 90 && r.height > 20 && r.height < 90
+            })[0]
+            if (nbEl) {
+              if (br.width < 100) {
+                for (let a = nbEl.parentElement; a && a !== document.body; a = a.parentElement) {
+                  if (getComputedStyle(a).backdropFilter !== 'none') a.style.setProperty('backdrop-filter', 'none', 'important')
+                }
+                nbEl.style.setProperty('position', 'fixed', 'important')
+                nbEl.style.setProperty('left', '49px', 'important')
+                nbEl.style.setProperty('top', '6px', 'important')
+                nbEl.style.setProperty('z-index', '60', 'important')
+              } else {
+                ;['position', 'left', 'top', 'z-index'].forEach((p) => nbEl.style.removeProperty(p))
+                for (let a = nbEl.parentElement; a && a !== document.body; a = a.parentElement) {
+                  if (a.style.getPropertyValue('backdrop-filter') === 'none') a.style.removeProperty('backdrop-filter')
+                }
+              }
+            }
+            // 搬顶栏实验整体回滚（主人 m02093：侧栏内容崩了进不去菜单）——钮回官方原位，零改动
             // 盒内所有实色后代一律打透（新会话按钮除外——它刚单独糊过 inline 磨砂，后写会覆盖）
             box.querySelectorAll('*').forEach((kid) => {
               if (kid.matches('[class*="newSession"]')) return
               if (opaqueIn(kid)) {
                 kid.style.setProperty('background', 'transparent', 'important')
+                kid.style.setProperty('background-image', 'none', 'important')
                 kid.style.setProperty('border-color', 'transparent', 'important')
               }
             })
@@ -4971,7 +5051,17 @@ window.__ModuleLoader__.load({
               up = up.parentElement
             }
           }
+          sideApply()
+          // 一条路：800ms 轮询自愈（收起/展开/拖宽/切会话怎么折腾都不怕）；配置变了清旧建新，不叠定时器
+          clearInterval(window.__yacheSidePoll)
+          window.__yacheSidePoll = setInterval(sideApply, 800)
         }
+        // logo 排位补偿作废（主人 m01995 定案后钮已搬出盒子去顶栏，不再压 logoRow）：
+        // 之前整排 translateX(34px)＋鲸鱼归 0 是为躲盒内按钮，现在全部清除回原位
+        const logoRow = document.querySelector('[class*="logoRow"]')
+        if (logoRow) [...logoRow.children].forEach((el) => el.style.removeProperty('transform'))
+        const brand = document.querySelector('[class*="brandMark"]')
+        if (brand) brand.style.removeProperty('transform')
         // 玻璃顶栏统一：顶栏（标题行+标签行的最外层容器）糊玻璃滑块那份 blur/tint。
         // 侧栏不在这里——侧栏只归「侧栏模糊/侧栏透明度/侧栏颜色」三项独立设置管（主人 m01205 定案），
         // 玻璃不再盖侧栏；想把整窗统一，把侧栏三项调成跟玻璃三项一致即可
@@ -5027,6 +5117,9 @@ window.__ModuleLoader__.load({
         } else if (wallEl) {
           wallEl.remove()
         }
+        // 旧「自绘克隆钮」方案已摘除（主人 m01970 定案改搬官方钮）：清掉可能残留的克隆元素
+        const oldTog = document.getElementById('yache-side-toggle')
+        if (oldTog) oldTog.remove()
         // 调试徽标已摘除：清掉可能残留的旧徽标元素
         const oldDbg = document.getElementById('yache-desk-debug')
         if (oldDbg) oldDbg.remove()

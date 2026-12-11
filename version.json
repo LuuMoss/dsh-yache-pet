@@ -1,5 +1,5 @@
 {
-  "version": "0.1.4",
-  "notes": "念字修正：多音字朗读（重新/行/重量等）与时间·数字·单位读法（9:05、37,652万元、3.7%）；市场更新不再误删已下载的依赖与 GPU 加速包。",
-  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.4"
+  "version": "0.1.5",
+  "notes": "桌面外观修复：磨砂盒不再横穿新会话按钮、拖宽/收起展开不再丢磨砂（DOM 重建后自动补妆）、按钮双层框消除、收起态新会话按钮钉顶栏可点、聊天头像移出气泡左右对称。",
+  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.5"
 }

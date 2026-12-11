@@ -3,6 +3,17 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.1.5] — 2026-12-11 (pre-release, not yet published)
+
+### Fixed
+- **Sidebar frost box no longer slices through the “New session” button**: the frosted panel's top edge is now measured at runtime from the button's real position (button top − 12 px, converted into the panel's own coordinate space — the earlier code mixed viewport and relative coordinates, which pushed the edge right across the button) and all four corners are rounded, matching the official framed look.
+- **Resize / collapse no longer wipes the look**: DSH re-renders (dragging the sidebar width, collapsing, expanding, switching sessions) *rebuilds* the sidebar DOM, so every one-shot style pass and its ResizeObserver ended up observing detached nodes — frosting, button colors and box edges vanished after a resize. The whole styling pass is now an idempotent re-apply that self-heals on a 800 ms poll, re-finding the box and button by geometry each round; no hard-coded width guard survives (the old `< 340 px` cap mis-picked the frost layer once the sidebar was dragged wider, painting an inner layer and leaving an outer one — the “double frame” artifact).
+- **Stray background-image layer behind the frost box removed**: the passthrough sweep only cleared `background-color`, so the official `background-image` layer behind the panel kept showing square corners behind the rounded frost; both are now cleared, and stale inline frost from earlier passes is wiped before repaint.
+- **Collapsed sidebar keeps the new-session button reachable**: when the sidebar is collapsed DSH squashes the column to 0 px wide and clips the button away; it is now floated (fixed) into the top bar right next to the collapse toggle — clicking it still creates a session, and it glides back into the sidebar on expand. No DOM was moved (moving React-owned nodes blanked the sidebar in earlier attempts).
+
+### Changed
+- **Chat avatars now float outside the message bubbles, symmetrically**: the injected avatars used to be the first flex item inside each row, which put the assistant avatar *inside* the bubble. Both sides now hover outside — yours top-right, the assistant's top-left — on the same horizontal line, with the gutter beside the bubbles (≈ 84 px) always large enough for the 24–64 px size slider.
+
 ## [0.1.4] — 2026-12-10 (pre-release, not yet published)
 
 ### Fixed
