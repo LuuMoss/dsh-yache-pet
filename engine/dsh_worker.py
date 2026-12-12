@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""dsh_worker.py — 雅澈桌宠 DSH 版 TTS 引擎 worker（DSH 原生重写，非 Hermes worker.py 搬运）。
+r"""dsh_worker.py — 雅澈桌宠 DSH 版 TTS 引擎 worker（DSH 原生重写，非 Hermes worker.py 搬运）。
 
 一条链路：文本 → 归一化 → 逐句切分 → GGML 克隆合成 → 流式 PCM 出 stdout。
 零落盘（全程内存）、每请求释放显存（把 VRAM 还给聊天主模型）、闲置看门狗自动退。
@@ -829,8 +829,33 @@ def _model_gen(kind, sent, spec, common):
     return result[0][0], result[1]
 
 
+# 2026-12-12（主人批准修复三，与 Hermes 侧同款）：阶梯转 CPU 只认显存/
+# 后端可用性错误——OOM、cuda 错误、backend 初始化失败。文件锁、模型小
+# 毛病等瞬时异常直接上抛，不再把整个进程永久钉在 CPU 上。
+_GPU_FAIL_MARKERS = (
+    "out of memory",
+    "cuda",
+    "alloc",
+    "no ggml backend",
+    "backend_init failed",
+)
+
+
+def _is_gpu_failure(exc):
+    """True only for GPU resource/availability errors (see _GPU_FAIL_MARKERS)."""
+    if isinstance(exc, MemoryError):
+        return True
+    msg = str(exc).lower()
+    return any(m in msg for m in _GPU_FAIL_MARKERS)
+
+
 def gen_with_fallback(spec, sent):
-    """GPU 生成失败 → 本进程落 CPU 阶梯（不来回抖）；数据错直接抛。"""
+    """GPU 生成失败 → 本进程落 CPU 阶梯（不来回抖）；数据错直接抛。
+
+    2026-12-12（主人批准修复三，与 Hermes worker 逐字对齐）：转 CPU
+    只认 _is_gpu_failure 判定的显存/后端可用性错误；瞬时非 GPU 异常
+    直接上抛；首载失败（_LAST_BACKEND 为 None）也进阶梯。
+    """
     global _CPU_STICKY
     for attempt in (1, 2):
         try:
@@ -838,7 +863,8 @@ def gen_with_fallback(spec, sent):
         except ValueError:
             raise
         except Exception as exc:
-            if attempt == 1 and _LAST_BACKEND and _LAST_BACKEND != "cpu":
+            if (attempt == 1 and (_LAST_BACKEND or "") != "cpu"
+                    and _is_gpu_failure(exc)):
                 _CPU_STICKY = True
                 with _model_lock:
                     _release_locked()

@@ -3,6 +3,12 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.1.6] — 2026-12-12 (pre-release, not yet published)
+
+### Fixed
+- **Voice engine GPU→CPU fallback now trips only on genuine GPU failures** (`engine/dsh_worker.py`): the “GPU failed → drop this process to CPU for its lifetime so it doesn’t oscillate” ladder previously fired on *any* exception once the model had loaded on a non-CPU backend — a one-off file lock or model glitch pinned the whole pet to CPU forever even though the GPU was perfectly fine. It now descends only for memory / backend-availability errors (out-of-memory, CUDA, `no ggml backend`, `backend_init failed`, matched via `_GPU_FAIL_MARKERS` / `_is_gpu_failure`); transient non-GPU errors are raised straight through. A first-load GPU failure (before any backend has been recorded) also enters the ladder now instead of being raised. Byte-for-byte the same fix as the Hermes-side worker.
+- **Importing the TTS worker no longer prints a `SyntaxWarning`**: the module docstring held Windows paths (`\models`, `.venv`, `\qwentts_cpp`) whose `\m` / `\.` / `\q` are not valid escape sequences, so Python warned on every import; the docstring is now a raw string. No behavior change.
+
 ## [0.1.5] — 2026-12-11 (pre-release, not yet published)
 
 ### Fixed
