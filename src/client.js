@@ -5141,8 +5141,10 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('shell.overlay', () =>
           ctx.slots.register({ name: 'shell.overlay', id: 'yache-desk', order: 998 }, DeskStyle),
         )
+        // priority:-1＝压过官方语音输入插件（它占默认 priority 0）。单槽位按「最低优先级渲染」，
+        // 这样桌宠这只话筒显示、官方语音输入让位隐藏，两者并存不撞车（修 m03357 同步冲突）。
         ctx.slots.inject('conversation.input.activity', () =>
-          ctx.slots.register({ name: 'conversation.input.activity', id: 'yache-mic', order: 999 }, Mic),
+          ctx.slots.register({ name: 'conversation.input.activity', id: 'yache-mic', order: 999, priority: -1 }, Mic),
         )
         // 正文晚点亮的气泡渲染（认领只在延时>0 时才开，见上面 mountReveal；视图常驻无副作用——
         // 没有我们的节点时这个 key 不会被渲染）。

@@ -3,6 +3,12 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.1.9] — 2026-12-14 (pre-release, not yet published)
+
+### Fixed
+- **The composer voice control no longer breaks the page's plugin sync** (`src/client.js`): DSH 0.3.0's official voice-input plugin (`@deepseek-ai/dsh-experimental-client-ui-voice-input`) and this plugin's pet microphone both target the single `conversation.input.activity` composer slot. With both registering at the default priority 0, the official plugin's registration was rejected — `single slot "conversation.input.activity" already has a registration at priority 0 … register at a different priority to shadow it` — and the page reported 本页面的插件未能完成同步. The pet microphone now registers at `priority: -1`, the lowest priority, so it shadows the official occupant deterministically instead of colliding with it: the page syncs cleanly again and the pet's voice control stays the visible composer control — the occupant selected for this release.
+- **The pet reads its persona-rewritten report aloud again instead of reciting the raw answer** (`src/index.js`): the paraphrase and proactive-chatter LLM calls now pin `reasoningEffort: 'off'`. When the session's reasoning effort was `high`, the model spent the reply's entire token budget on the reasoning block and squeezed the visible answer empty — the plugin's text extractor returned nothing, so the pet fell back to reading the raw answer verbatim. Both calls are short summary/report tasks rather than deep reasoning, so the thinking level is now fixed off and no longer drifts with the session setting.
+
 ## [0.1.8] — 2026-12-13 (pre-release, not yet published)
 
 ### Security

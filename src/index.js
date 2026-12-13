@@ -237,6 +237,9 @@ async function paraphraseReply(ctx, text, cfg, sessionId, logPath = PARAPHRASE_L
     for await (const chunk of ctx.llm.stream({
       provider,
       model,
+      // 转述是摘要汇报、不是深度推理：思考档钉死 off，不随会话档位漂移。
+      // high 档下模型把 maxTokens 烧在 reasoning 块、正文被挤空 → blockText 抠空 → 回退念原文。
+      reasoningEffort: 'off',
       system,
       messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
       maxTokens: detail.maxTokens,
@@ -255,9 +258,14 @@ async function paraphraseReply(ctx, text, cfg, sessionId, logPath = PARAPHRASE_L
     paraLog('退原文：finish kind=' + String((finish && finish.kind) || 'none') + ' 用时 ' + (Date.now() - startedAt) + 'ms')
     return ''
   }
-  const said = blockText(assembler.blocks())
-    .trim()
-  paraLog((said ? '转述成功：' + said.length + ' 字' : '退原文：转述输出为空') + ' 用时 ' + (Date.now() - startedAt) + 'ms')
+  const blocks = assembler.blocks() || []
+  const said = blockText(blocks).trim()
+  if (said) {
+    paraLog('转述成功：' + said.length + ' 字 用时 ' + (Date.now() - startedAt) + 'ms')
+  } else {
+    // TEMP-DIAG：输出为空时把 finish.kind 和块类型清单打出来，定位是 reasoning 块/maxTokens 截断还是模型空回
+    paraLog('退原文：转述输出为空 finish=' + String((finish && finish.kind) || 'none') + ' blocks=[' + blocks.map((b) => (b && b.type) || '?').join(',') + '] 块数=' + blocks.length + ' 用时 ' + (Date.now() - startedAt) + 'ms')
+  }
   return said
 }
 
@@ -480,6 +488,8 @@ async function proactiveLine(ctx, cfg, sessionId, prev, weather, balance) {
     for await (const chunk of ctx.llm.stream({
       provider: route.provider,
       model: route.model,
+      // 搭话也是短句汇报、不是深度推理：思考档钉死 off，跟转述同因——high 档会把 maxTokens 烧在 reasoning 块、正文被挤空。
+      reasoningEffort: 'off',
       system: sys,
       messages: [{ role: 'user', content: [{ type: 'text', text: '现在搭一句。' }] }],
       maxTokens: PROACTIVE_MAX_TOKENS,
