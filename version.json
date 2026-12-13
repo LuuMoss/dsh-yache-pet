@@ -1,5 +1,5 @@
 {
-  "version": "0.1.7",
-  "notes": "准入门禁 fail-closed：宿主鉴权服务不可用时全部插件路由（设置读写、语音组件安装等）拒 503、不再静默放行（polang233/dsh-plugin-index#1061）；宿主正常时行为不变。",
-  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.7"
+  "version": "0.1.8",
+  "notes": "准入门禁归一宿主原生：插件路由改声明 auth:'required'，由宿主 WebServer 逐请求鉴权（fail-closed），根治 DSH 0.3.0 下 connection 服务请求级不注入导致的旧手动门禁失效；dsh-llm peer 范围兼容 0.3.0（polang233/dsh-plugin-index#1061）。",
+  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.8"
 }

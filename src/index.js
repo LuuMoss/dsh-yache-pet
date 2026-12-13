@@ -2112,6 +2112,29 @@ export function apply(ctx, config) {
     const p = Number(ctx.webServer?.port) || 0
     return p > 0 ? `http://127.0.0.1:${p}` : ''
   }
+  // 0.3.0 适配：connection.authenticatedUrl 已移除；带 ?token= 的认证入口地址改由
+  // host-authentication-token 经 webserver/entry-url 事件发布（remote-connection 的 loginUrl 同路）。
+  // 依次试各已知 emit/get 路径，都拿不到返回 ''（小窗主进程回退 loadFile，不崩）。
+  function deskAuthUrl(ctx, base) {
+    // ① 0.2.x 旧路（留着兜底，0.3.0 恒空）
+    try { const f = ctx.connection && ctx.connection.authenticatedUrl; if (typeof f === 'function') { const u = f.call(ctx.connection, base); if (u) return String(u) } } catch { /* 落空继续 */ }
+    // ② 0.3.0：emit webserver/entry-url，收集带 ?token= 的入口
+    let root = null
+    try { root = new URL(base) } catch { /* ignore */ }
+    const pick = (entries) => {
+      for (const e of (entries || [])) {
+        try { const u = new URL(e.url); if (u.searchParams.get('token') && (!root || (u.origin === root.origin && u.pathname === root.pathname))) return String(e.url) } catch { /* ignore */ }
+      }
+      return ''
+    }
+    const emitters = []
+    try { if (typeof ctx.emit === 'function') emitters.push((en) => ctx.emit('webserver/entry-url', base, en)) } catch { /* ignore */ }
+    try { const ws = ctx.webServer || (ctx.get && ctx.get('webServer')); if (ws && typeof ws.emit === 'function') emitters.push((en) => ws.emit('webserver/entry-url', base, en)) } catch { /* ignore */ }
+    for (const em of emitters) { try { const en = []; em(en); const u = pick(en); if (u) return u } catch { /* ignore */ } }
+    // ③ remote-connection 服务 loginUrl()（owner-only，可能抛，接住）
+    try { const rc = (ctx.get && ctx.get('remote-connection')) || ctx.remoteConnection; if (rc && typeof rc.loginUrl === 'function') { const u = rc.loginUrl(); if (u) return String(u) } } catch { /* ignore */ }
+    return ''
+  }
   function deskStart() {
     if (deskChild && !deskChild.killed && deskChild.exitCode === null) return { ok: true, already: true, pid: deskChild.pid }
     const exe = findElectron()
@@ -2124,9 +2147,10 @@ export function apply(ctx, config) {
     delete env.ELECTRON_RUN_AS_NODE
     delete env.ELECTRON_NO_ATTACH_CONSOLE
     env.DSH_YACHE_BASE = base + PREFIX
-    // 小窗换 cookie 用：宿主 connection 服务给本进程 launch token 拼出的地址；
+    // 小窗换 cookie 用：本进程 launch token 拼出的认证地址（0.3.0 走 entry-url 事件，见 deskAuthUrl）；
     // 小窗主进程拿它预热 cookie 后才能进准入 fence（换不到就回退 loadFile 老路）
-    try { env.DSH_YACHE_AUTH_URL = String(ctx.connection?.authenticatedUrl?.(base) || '') } catch { env.DSH_YACHE_AUTH_URL = '' }
+    try { env.DSH_YACHE_AUTH_URL = deskAuthUrl(ctx, base) } catch { env.DSH_YACHE_AUTH_URL = '' }
+    try { ctx.logger?.info?.('[yache-pet] deskStart AUTH_URL ' + (env.DSH_YACHE_AUTH_URL ? 'ok(len=' + env.DSH_YACHE_AUTH_URL.length + ')' : 'EMPTY→loadFile 回退')) } catch {}
     env.DSH_YACHE_SCALE = String(Number(cfgNow(config.petScale, 0.4)) || 0.4)
     env.DSH_YACHE_POS = DESKTOP_POS
     // 初始位置四角 + 置顶：小窗主进程自己不开口问设置，只在 spawn 时吃这两个初值
@@ -2181,18 +2205,16 @@ export function apply(ctx, config) {
       ctx.webServer.register({
         kind: 'prefix',
         path: PREFIX,
+        // 宿主原生鉴权（回应 #1061 fail-closed）：0.3.0 的 WebRoute 自带 auth 策略字段，
+        // 不写时宿主缺省即 'required'（app.asar：`auth ?? "required"`）。WebServer 经 connection
+        // 的 webserver/authorize 逐请求查 Host/Origin＋登录凭证，未认证/不可信直接 401/403/503，
+        // credential 服务不可用返 503——原生 fail-closed。旧手动门禁（ctx.connection.admit/
+        // requestRejection）在 0.3.0 下空转：connection 没注入到请求级 ctx，属性访问抛
+        // 「cannot get property "connection.authentication" without inject」，永远取不到 admit
+        // 只能 fail-open。此处摘除它，把鉴权归一到宿主这一条原生路径（多条兜底链统一成一条）。
+        auth: 'required',
         handler: async (req, res) => {
           try {
-            // 宿主准入（治本）：connection 服务逐请求查 Host/Origin  fence 与登录 cookie
-            //（官方 open-in-app 路由同款接法）。不可信来源 403、未认证 401，
-            // 只有 DSH 自家浏览器（带 cookie）和换到 cookie 的小窗能进来。
-            // fail-closed（polang233/dsh-plugin-index#1061 的要求）：鉴权服务/方法
-            // 缺失时拒 503，不静默放行——契约里 undefined 只表示「查过、放行」，
-            // 不能和「没法查」混为一谈。
-            const rej = typeof ctx.connection?.requestRejection === 'function'
-              ? ctx.connection.requestRejection(req)
-              : 503
-            if (rej !== void 0) { res.statusCode = rej; res.end(); return }
             const url = new URL(req.url || '/', 'http://localhost')
             const rest = decodeURIComponent(url.pathname.slice(PREFIX.length + 1))
             if (rest === 'manifest') {

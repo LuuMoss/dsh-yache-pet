@@ -3,6 +3,14 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.1.8] — 2026-12-13 (pre-release, not yet published)
+
+### Security
+- **Admission is now enforced by the host's native route auth, not a plugin-side gate** (`src/index.js`): the v0.1.7 fence called `connection.requestRejection` through the service context, but under DSH 0.3.0 the connection service is not injected at request level, so that gate could not run reliably there. The plugin's HTTP routes now declare `auth: 'required'` and the host's WebServer authenticates every request itself (anonymous → 401, foreign origin without a session cookie → 403, host auth service unavailable → 503), passing the verified peer to the handler. The manual gate is removed and admission is unified onto this single host-native path — the fail-closed behaviour requested in polang233/dsh-plugin-index#1061 is now enforced by the host and cannot drift from its auth state.
+
+### Changed
+- **DSH 0.3.0 compatibility** (`package.json`): the `@deepseek-ai/dsh-llm` peer-dependency range now also accepts `^0.3.0-rc.1` (previously `^0.2.0-rc.1` only), so the plugin installs on DSH 0.3.0-rc.1 without a peer warning. No runtime code change from this.
+
 ## [0.1.7] — 2026-12-13 (pre-release, not yet published)
 
 ### Security
