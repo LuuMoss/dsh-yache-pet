@@ -1,5 +1,5 @@
 {
-  "version": "0.1.6",
-  "notes": "语音引擎稳健性修复：GPU→CPU 回落只认显存/后端可用性错误（爆显存/CUDA/后端初始化失败），瞬时异常不再把进程永久钉在 CPU；首载失败也正确进阶梯；引擎 docstring 改 raw 字符串消除导入期 SyntaxWarning。",
-  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.6"
+  "version": "0.1.7",
+  "notes": "准入门禁 fail-closed：宿主鉴权服务不可用时全部插件路由（设置读写、语音组件安装等）拒 503、不再静默放行（polang233/dsh-plugin-index#1061）；宿主正常时行为不变。",
+  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.7"
 }

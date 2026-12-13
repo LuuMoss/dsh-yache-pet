@@ -2185,8 +2185,13 @@ export function apply(ctx, config) {
           try {
             // 宿主准入（治本）：connection 服务逐请求查 Host/Origin  fence 与登录 cookie
             //（官方 open-in-app 路由同款接法）。不可信来源 403、未认证 401，
-            // 只有 DSH 自家浏览器（带 cookie）和换到 cookie 的小窗能进来
-            const rej = ctx.connection?.requestRejection?.(req)
+            // 只有 DSH 自家浏览器（带 cookie）和换到 cookie 的小窗能进来。
+            // fail-closed（polang233/dsh-plugin-index#1061 的要求）：鉴权服务/方法
+            // 缺失时拒 503，不静默放行——契约里 undefined 只表示「查过、放行」，
+            // 不能和「没法查」混为一谈。
+            const rej = typeof ctx.connection?.requestRejection === 'function'
+              ? ctx.connection.requestRejection(req)
+              : 503
             if (rej !== void 0) { res.statusCode = rej; res.end(); return }
             const url = new URL(req.url || '/', 'http://localhost')
             const rest = decodeURIComponent(url.pathname.slice(PREFIX.length + 1))

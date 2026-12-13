@@ -3,6 +3,11 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.1.7] — 2026-12-13 (pre-release, not yet published)
+
+### Security
+- **Admission fence is now fail-closed** (`src/index.js`): the per-request host-auth gate called `connection.requestRejection` through an optional chain, so a host build where the connection service (or that method) is unavailable yielded `undefined` — indistinguishable from "checked and allowed" — and every plugin request slipped through unauthenticated: settings read/write, voice-component install (STT / TTS setup jobs) and all other routes included. The gate now verifies the method exists before calling it and answers **503** when the host's auth service is unavailable; only a real "checked, allow" (`undefined` returned by an invoked `requestRejection`) passes. When the service is present, behaviour is unchanged (401 anonymous, 403 foreign origin). Requested in polang233/dsh-plugin-index#1061.
+
 ## [0.1.6] — 2026-12-12 (pre-release, not yet published)
 
 ### Fixed
