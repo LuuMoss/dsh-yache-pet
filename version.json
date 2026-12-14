@@ -1,5 +1,5 @@
 {
-  "version": "0.1.9",
-  "notes": "修复语音输入控件槽位冲突：DSH 0.3.0 官方 voice-input 插件与桌宠麦克风同抢 conversation.input.activity 单槽、都在 priority 0 导致官方插件注册被拒、页面报「本页面的插件未能完成同步」；桌宠改以 priority:-1（最低）注册，确定性压住官方占用而非撞车，页面恢复干净同步、桌宠语音控件保持为可见占用方（本次发布选定）。另修复桌宠念读不做人设转述、照念回复原文：转述与主动搭话两处 LLM 调用钉死 reasoningEffort 为 off、不再随会话思考档漂移——high 档下模型把回复预算烧进 reasoning 块、正文被挤空，插件抠文本落空只能回退念原文，钉死后恢复按人设转述念读。",
-  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.1.9"
+  "version": "0.2.0",
+  "notes": "通用化：插件内每次调模型（转述 / 主动搭话）不再挑对面的推理引擎，新增两条用户可调规矩——①「说话额度下限」llmMaxTokens（默认 4096，可调 128~32000）：每次调用的 token 预算下限，实际预算取它与各调用设计值的较大者，对面引擎就算默认思考、把预算烧进 reasoning 块，正文也不会被挤空；②「别思考提示」llmEffortHint 三档（auto / on / off，默认 auto）：auto 档每条模型路线首次调用做一次 64 token 探测，探出正文就照发 reasoningEffort:off、探空就不发，纯靠预算保底兜底；也可强制恒发（引擎认这个字段）或恒不发（引擎对陌生字段报错）。行为引擎设置页新增「说话额度下限」「别思考提示」两行人话文案；docs/DETAIL.md 增「通用化规矩（v0.2.0）」一节。转述与主动搭话不再钉死 reasoningEffort:off，改走这两条规矩；已知本地引擎行为不变。",
+  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.2.0"
 }

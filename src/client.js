@@ -4300,6 +4300,8 @@ window.__ModuleLoader__.load({
           Row({ label: '念主动搭话', desc: '她主动搭那句要不要出声（关掉＝只出气泡不出声）。你开着录音转写时她一句都不搭', children: Switch({ value: st.speakProactive !== false, onChange: (v) => set('speakProactive', v) }) }),
           Row({ label: '碎碎念', desc: '她主动搭话的台词就是这里现编的（一句约 30 字，很省）；关掉后她不再自己找话搭', children: Switch({ value: st.llmLinesEnabled !== false, onChange: (v) => set('llmLinesEnabled', v) }) }),
           Row({ label: '台词预算/小时', children: Slide({ min: 1, max: 30, step: 1, value: st.llmLineBudgetPerHour ?? 6, onChange: (v) => set('llmLineBudgetPerHour', v) }) }),
+          Row({ label: '输出预算保底', desc: '她每说一句话，模型可用的说话额度下限（大致按字数算）。有的模型会先在心里打一大段草稿，把额度烧光、正文一个字不剩——这个保底保证额度永远够她把话说出来，对任何引擎都生效；不打草稿的模型也不会因此多说什么。推荐 4096', children: Slide({ min: 128, max: 32000, step: 128, value: Math.min(32000, Math.max(128, Number(st.llmMaxTokens) || 4096)), fmt: (v) => v + ' 字', onChange: (v) => set('llmMaxTokens', v) }) }),
+          Row({ label: '别思考提示', desc: '有些模型会先在心里想一大段再开口（慢、还占字数）。这一项决定要不要提醒它「别多想，直接说」。自动判断＝先试一次，引擎听话就一直提醒（推荐，不用管）；总是提醒＝确定引擎吃这一套；不提醒＝引擎遇到这句话会出错时才用。不管选哪个，上面的输出预算保底都兜底，不会吐空', children: Sel({ value: String(st.llmEffortHint || 'auto'), options: [{ value: 'auto', label: '自动判断（推荐）' }, { value: 'on', label: '总是提醒它别多想' }, { value: 'off', label: '不提醒，让它自己想' }], onChange: (v) => set('llmEffortHint', v) }) }),
         ],
       })
     }

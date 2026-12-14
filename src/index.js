@@ -232,20 +232,23 @@ async function paraphraseReply(ctx, text, cfg, sessionId, logPath = PARAPHRASE_L
   const assembler = new BlockAssembler()
   // 同一条模型路，转述（turn/end 里发）和搭话（定时器里发）谁慢谁快要有数
   const startedAt = Date.now()
+  // 通用化规矩（v0.2.0）：预算保底 + 「别思考」提示策略，跟搭话同一条 helper（见 resolveEffortHint）。
+  const effort = await resolveEffortHint(ctx, cfg, provider, model, paraLog)
+  const streamOpts = {
+    provider,
+    model,
+    system,
+    messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+    // 预算 = max(汇报设计值, 保底)：提示词已压着长度，保底只是给「默认思考」的引擎留思考余量，
+    // 不思考的引擎一个字不多生成（生成到正文结束就停）。
+    maxTokens: Math.max(detail.maxTokens, budgetFloor(cfg)),
+    purpose: 'dsh-yache-pet-paraphrase',
+    signal: AbortSignal.timeout(timeoutMs),
+  }
+  if (effort) streamOpts.reasoningEffort = effort
   try {
     // purpose 的 LlmRequestPurposeMap 只是 TS 声明（咱是 JS 文件，运行期 adapters 不拒未知 purpose）。
-    for await (const chunk of ctx.llm.stream({
-      provider,
-      model,
-      // 转述是摘要汇报、不是深度推理：思考档钉死 off，不随会话档位漂移。
-      // high 档下模型把 maxTokens 烧在 reasoning 块、正文被挤空 → blockText 抠空 → 回退念原文。
-      reasoningEffort: 'off',
-      system,
-      messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
-      maxTokens: detail.maxTokens,
-      purpose: 'dsh-yache-pet-paraphrase',
-      signal: AbortSignal.timeout(timeoutMs),
-    })) {
+    for await (const chunk of ctx.llm.stream(streamOpts)) {
       assembler.push(chunk)
     }
   } catch (err) {
@@ -324,7 +327,9 @@ function probeAgent(key) {
 
 // 主动搭话的台词：旁路 LLM 现编，走的是人设正文当 system。
 // 只走事件环，绝不写官方会话日志。
-const PROACTIVE_MAX_TOKENS = 120
+//  120→400（2026-12-14 实测）：12-13 晚本地 qwen4 十四试八空——120 点疑被隐藏思考烧光，
+// 正文一个字没挤出来。台词仍被提示词压着 ≤30/45 字，多出来的只是给思考留的余量。
+const PROACTIVE_MAX_TOKENS = 400
 //  实测：12 秒到点就是 `失败：stream kind=aborted` —— 会话当前模型那时正被
 // 我这边的回合占着/本来就慢，12 秒跑不完。搭话不在响应链路上，宁可慢也要出得了口，提到 25 秒。
 //  实测：25 秒到点 `partial=0 字（上游一个字都没回）` —— guard/sid/路线全对，是
@@ -340,6 +345,57 @@ function proactiveLog(what) {
   } catch {
     /* 日志写不进不影响念读 */
   }
+}
+
+// ===== 通用化规矩（v0.2.0）：全引擎通用的 LLM 调用选项 =====
+// 别人机器上的推理引擎五花八门（Strata/Ollama/llama.cpp/vLLM…），「别思考」提示（reasoningEffort:off）
+// 认不认全看引擎；不认的引擎默认思考、把 maxTokens 烧在 reasoning 块、正文被挤空（本机 qwen4 实测
+// 十四试八空，见 PROACTIVE_MAX_TOKENS 注释）。所有 OpenAI 兼容服务端都尊重的一条保证只有
+// **输出预算够大**，所以预算保底（llmMaxTokens，调用点取 max(设计值, 保底)）是主轴，提示只是加速器。
+// 提示发不发由 llmEffortHint 决定：on=恒发 / off=恒不发 / auto（默认）=每条路线一次性探测：
+// 64 token 小请求带提示，有正文回来说明引擎吃提示 → 发；空/超时/报错 → 不发、纯靠预算保底。
+// 探测结果按 provider/model 缓存在进程内存（换路线重探）；探测顺手把冷引擎热起来。
+const PROBE_MAX_TOKENS = 64
+const PROBE_TIMEOUT_MS = 30000
+const EFFORT_PROBE_CACHE = new Map() // 'provider/model' → true=吃提示 / false=不吃
+
+// 输出预算保底归一（裸值/引用对象两形态都走 cfgNow；越界夹回）。
+function budgetFloor(cfg) {
+  const n = Number(cfgNow(cfg && cfg.llmMaxTokens, 4096))
+  return Number.isFinite(n) ? Math.min(32000, Math.max(128, Math.round(n))) : 4096
+}
+
+// auto 档的路线探测。返回 'off'（发提示）或 null（不发）；on/off 档不探测直接回。
+// log 可选：探测结论落哪个日志（proactiveLog / paraLog 都受 DSH_YACHE_DEBUG=1 门控）。
+async function resolveEffortHint(ctx, cfg, provider, model, log) {
+  const policy = String(cfgNow(cfg && cfg.llmEffortHint, 'auto') || 'auto').toLowerCase()
+  if (policy === 'on') return 'off'
+  if (policy === 'off') return null
+  const key = provider + '/' + model
+  if (EFFORT_PROBE_CACHE.has(key)) return EFFORT_PROBE_CACHE.get(key) ? 'off' : null
+  let ok = false
+  try {
+    const assembler = new BlockAssembler()
+    for await (const chunk of ctx.llm.stream({
+      provider,
+      model,
+      reasoningEffort: 'off',
+      system: '只回一个字：好',
+      messages: [{ role: 'user', content: [{ type: 'text', text: '探测' }] }],
+      maxTokens: PROBE_MAX_TOKENS,
+      purpose: 'dsh-yache-pet-probe',
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    })) {
+      assembler.push(chunk)
+    }
+    const finish = assembler.finish
+    ok = !!finish && finish.kind !== 'error' && finish.kind !== 'aborted' && blockText(assembler.blocks()).trim().length > 0
+  } catch {
+    /* 探测抛错（引擎不认字段/连不上）= 不吃提示 */
+  }
+  EFFORT_PROBE_CACHE.set(key, ok)
+  if (log) log('探测 ' + key.slice(0, 60) + '：别思考提示' + (ok ? '有效→照发' : '无效→不发，纯靠预算保底'))
+  return ok ? 'off' : null
 }
 // ===== 天气播报（2026-12-07 主人定案：只搭主动搭话的车，自己不开口抢话）=====
 // 按需抓取不轮询：到点要播才拉，结果缓存 30 分钟；主 wttr.in（中文城市名直认、免费无 key），
@@ -482,20 +538,22 @@ async function proactiveLine(ctx, cfg, sessionId, prev, weather, balance) {
     '- 这句话里不许出现英文单词、英文文件名或路径——克隆嗓一遇英文就串到别人嗓子上。\n' +
     (prev ? '- 上一句你说过：「' + prev + '」，这句别再重复同样的说法。\n' : '') +
     '- 直接输出那一句，不要引号、不要前后缀。'
+  // 通用化规矩（v0.2.0）：预算保底 + 提示策略，跟转述同一条 helper（见 resolveEffortHint）。
+  const effort = await resolveEffortHint(ctx, cfg, route.provider, route.model, proactiveLog)
+  const streamOpts = {
+    provider: route.provider,
+    model: route.model,
+    system: sys,
+    messages: [{ role: 'user', content: [{ type: 'text', text: '现在搭一句。' }] }],
+    maxTokens: Math.max(PROACTIVE_MAX_TOKENS, budgetFloor(cfg)),
+    purpose: 'dsh-yache-pet-proactive',
+    signal: AbortSignal.timeout(PROACTIVE_TIMEOUT_MS),
+  }
+  if (effort) streamOpts.reasoningEffort = effort
   try {
     let text = ''
     const assembler = new BlockAssembler()
-    for await (const chunk of ctx.llm.stream({
-      provider: route.provider,
-      model: route.model,
-      // 搭话也是短句汇报、不是深度推理：思考档钉死 off，跟转述同因——high 档会把 maxTokens 烧在 reasoning 块、正文被挤空。
-      reasoningEffort: 'off',
-      system: sys,
-      messages: [{ role: 'user', content: [{ type: 'text', text: '现在搭一句。' }] }],
-      maxTokens: PROACTIVE_MAX_TOKENS,
-      purpose: 'dsh-yache-pet-proactive',
-      signal: AbortSignal.timeout(PROACTIVE_TIMEOUT_MS),
-    })) {
+    for await (const chunk of ctx.llm.stream(streamOpts)) {
       assembler.push(chunk)
       const partial = blockText(assembler.blocks())
       if (partial.length > 400) break
@@ -568,7 +626,7 @@ const SETTINGS_KEYS = [
   'bubbleFontFamily', 'bubbleFontSize', 'bubbleFontWeight', 'bubbleFontColor', 'bubbleBgColor', 'bubbleBgOpacity',
   'bubbleWidth', 'bubbleHeight',
   'behaviorEngineEnabled', 'interactionFlags', 'activityLevel', 'idleSpeakLines', 'quietHours', 'desktopWindowEnabled',
-  'proactiveCooldownSec', 'proactiveIdleSec', 'llmLinesEnabled', 'llmLineBudgetPerHour',
+  'proactiveCooldownSec', 'proactiveIdleSec', 'llmLinesEnabled', 'llmLineBudgetPerHour', 'llmMaxTokens', 'llmEffortHint',
   'balanceEnabled', 'balanceIntervalMin', 'weatherEnabled', 'weatherCity', 'weatherIntervalMin', 'includeSubagents',
   'deskWallpaperEnabled', 'deskWallpaperImage', 'deskWallpaperFit', 'deskWallpaperBlur', 'deskWallpaperScrim',
   'deskGlassEnabled', 'deskGlassBlur', 'deskGlassOpacity', 'deskGlassTint',

@@ -3,6 +3,18 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.2.0] — 2026-12-14 (pre-release, not yet published)
+
+### Added
+- **Two new behaviour-engine settings make the plugin's model calls engine-agnostic** (`src/settings.js`, `src/index.js`, `src/client.js`, `cordis.patch.yml`): every in-plugin LLM call (paraphrase / proactive chatter / hint probe) now follows two user-configurable rules, so the plugin does not depend on which inference engine sits on the other side (Ollama / llama.cpp / vLLM / Strata…):
+  - **Output budget floor** (`llmMaxTokens`, default 4096, range 128–32000; settings row 「说话额度下限」): the per-call token-budget floor — the actual budget is the larger of this floor and each call's designed value (300 / 700 / 1000). Even an engine that defaults to thinking and burns the whole budget into reasoning blocks can no longer squeeze the visible answer empty.
+  - **Don't-overthink hint, three levels** (`llmEffortHint`: `auto` / `on` / `off`, default `auto`; settings row 「别思考提示」): whether to send `reasoningEffort: 'off'` at all. In `auto` the plugin runs a one-time 64-token probe on the first call of each model route — if the probe returns visible text the hint is sent, if it comes back empty the hint is dropped and the budget floor alone guarantees a non-empty answer. `on` / `off` force the hint on / off for engines that honour or reject the field.
+- **Settings-UI rows for both new settings** (`src/client.js`), plain-language labels, saved through the existing settings route.
+- **docs/DETAIL.md**: new 「通用化规矩（v0.2.0）」 section documenting the two rules.
+
+### Changed
+- The paraphrase (`paraphraseReply`) and proactive-chatter (`proactiveLine`) LLM calls no longer hard-pin `reasoningEffort: 'off'`; both now resolve the hint through the `auto` probe above and apply the budget floor. On the known local engines behaviour is unchanged — the probe answers the same way the pin did, and the default floor (4096) sits at or above every designed budget, so the effective budget can only grow, never shrink.
+
 ## [0.1.9] — 2026-12-14 (pre-release, not yet published)
 
 ### Fixed

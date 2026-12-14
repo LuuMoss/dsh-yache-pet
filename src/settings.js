@@ -154,6 +154,15 @@ export const Config = Schema.object({
   llmLinesEnabled: Schema.boolean().default(false).description('允许碎碎念（阶段3 生效）'),
   llmLineBudgetPerHour: Schema.number().default(6).description('碎碎念每小时预算（阶段3 生效）'),
 
+  // ── 通用化规矩（v0.2.0）：语音链路的脑子可能是任何推理引擎（Strata/Ollama/llama.cpp/vLLM…）──
+  // 输出预算保底是全引擎唯一通用的保证：有的引擎默认思考、把 maxTokens 烧光挤空正文
+  // （本机 qwen4 实测十四试八空），而所有 OpenAI 兼容服务端都尊重 max_tokens。
+  llmMaxTokens: Schema.number().min(128).max(32000).default(4096)
+    .description('输出预算保底（128~32000，推荐 4096）：插件内每次 LLM 调用（转述/搭话/探测）的 token 预算下限，实际预算=它与各调用设计值的较大者。对面是「默认思考」的引擎时，靠这个保底正文才不会被挤空——对任何推理引擎都生效的一项'),
+  // 「别思考」提示（reasoningEffort:off）不是全引擎通用：认不认取决于引擎。auto=按路线一次性探测决定。
+  llmEffortHint: Schema.union(['auto', 'on', 'off']).default('auto')
+    .description('别思考提示怎么发：auto=每条模型路线首次调用先做一次 64 token 探测，探出正文就发提示、探空/超时就不发（推荐，零配置）/ on=恒发（确定引擎认这个字段）/ off=恒不发（引擎对陌生字段报错时用）。三档都有上面的输出预算保底兜底，不会吐空'),
+
   // 余额（已接入：到点在主动搭话里播一次 DeepSeek 官方余额，缺钥匙/断网就安静跳过）
   balanceEnabled: Schema.boolean().default(false).description('余额播报总开关（读 DEEPSEEK_API_KEY 查 DeepSeek 官方余额，低于 2 元会提醒充值）'),
   balanceIntervalMin: Schema.number().min(0).default(360).description('余额播报间隔（分钟）：0=关，60/180/360/720/1440，默认每 6 小时'),
