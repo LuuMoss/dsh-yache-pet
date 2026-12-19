@@ -11,7 +11,7 @@
 
         # ── 语音链路：醒 ──
         wakeWordEnabled: true
-        wakeWord: ''         # 出厂留空：用户装好自己在设置页填唤醒词（本机「小雅」存在 profile 层，不随包走）
+        wakeWord: ''         # 出厂留空：用户装好自己在设置页填唤醒词（本机名字存在 profile 层，不随包走）
 
         # ── 语音链路：听（借 DSH 自带 SenseVoice，不重建）──
         sttEngine: sensevoice

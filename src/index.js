@@ -798,7 +798,7 @@ function activityTitle(name, args, style) {
 //    ③：原来这里的 8 秒硬冷却会把「她答完话用户紧接着再喊」的接话吞掉——冷却移到 client 念读完清零）；
 //    ③ 念读/手动录音期间暂停监听由 client 唤醒耳自己停，这里不用查。
 // 中文唤醒词按字面匹配、英文按词边界+忽略大小写——按唤醒词文字自动分流（同按脚本选模型的思路）。
-// variants：SenseVoice 常把「助手」转成谐音（小呀/小鸭/小压…），唤醒词变体
+// variants：SenseVoice 常把唤醒词转成谐音（同音/近音的别字），唤醒词变体
 // （设置 wakeWordVariants 逗号分隔）与主词进同一匹配列表、同闸同剥词——命中哪个都算喊她。
 const WAKE_DEDUPE_MS = 1500
 const PUNCT_RE = /[，。！？、；：,.!?;:\s]/
@@ -811,6 +811,14 @@ function matchWake(text, word, variants) {
   for (const w of words) {
     const r = matchOneWake(t, w)
     if (r) return r
+  }
+  // 同音字兜底：字面（含变体）都没中时，中文唤醒词再按拼音认一遍——
+  // SenseVoice 把唤醒词听成任何同音别字，读音对得上就算喊她。
+  for (const w of words) {
+    if (/[\u3400-\u9fff]/.test(w)) {
+      const r = matchPinyinWake(t, w)
+      if (r) return r
+    }
   }
   return null
 }
@@ -828,13 +836,57 @@ function matchOneWake(t, w) {
     }
     if (idx < 0) return null
     const rest = t.slice(idx + w.length).replace(/^[\s，。！？、；：,.!?;:~～·]+/, '').trim()
-    return { command: rest }
+    return { command: rest, via: 'literal' }
   }
   const esc = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const m = new RegExp('(^|[\\s，。！？、；：])\\s*' + esc + '\\b', 'i').exec(t)
   if (!m) return null
   const rest = t.slice(m.index + m[0].length).replace(/^[\s，。！？、；：,.!?;:~～·]+/, '').trim()
-  return { command: rest }
+  return { command: rest, via: 'literal' }
+}
+
+// —— pinyin-pro 懒加载（可选依赖）——
+// 谐音/拼音兜底是可选能力：装了 pinyin-pro → 开拼音兜底；没装 → 只认精确唤醒词 + 变体
+// （matchPinyinWake 经 tonelessPinyin 自然退避，不报错、不影响插件加载）。
+// 设置里「下载谐音拼音库」按钮把它下到 node_modules/pinyin-pro；下完 loadPinyin() 即拾起，无需重启。
+// 版本与 package.json 的 optionalDependencies.pinyin-pro 保持一致；升级时两处一起改。
+const PINYIN_VER = '3.29.5'
+const PINYIN_TGZ_URLS = [
+  'https://registry.npmmirror.com/pinyin-pro/-/pinyin-pro-' + PINYIN_VER + '.tgz',
+  'https://registry.npmjs.org/pinyin-pro/-/pinyin-pro-' + PINYIN_VER + '.tgz',
+]
+let pinyinFn = null
+function loadPinyin() {
+  if (pinyinFn) return Promise.resolve(true)
+  return import('pinyin-pro')
+    .then((mod) => { pinyinFn = mod.pinyin || (mod.default && mod.default.pinyin) || null; return !!pinyinFn })
+    .catch(() => false)
+}
+loadPinyin() // 启动试一次；没装 pinyin-pro 就静默跳过，不影响插件加载
+
+// —— 唤醒词拼音匹配 ——
+// SenseVoice 常把唤醒词写成同音/近音别字（字不同、音同或近），手列变体只是治标。
+// 这里按「拼音」兜底：把唤醒词和转写里每个等长汉字子串都转成无声调拼音再比对——
+// 只要读音对得上就算命中，不管它把名字听成哪个字。边界条件与字面匹配完全一致
+// （句首 / 停顿边界后 / 前面只有 ≤2 字转写杂音；词后紧跟「的」是所属引用，跳过）。
+const tonelessPinyin = (s) => {
+  if (!pinyinFn) return '' // 没装 pinyin-pro：无拼音兜底，只认精确 + 变体
+  try { return pinyinFn(s, { toneType: 'none', type: 'array' }).join('').toLowerCase() } catch { return '' }
+}
+function matchPinyinWake(t, w) {
+  const wLen = w.length
+  const wPy = tonelessPinyin(w)
+  if (!wPy) return null
+  for (let i = 0; i + wLen <= t.length; i++) {
+    const sub = t.slice(i, i + wLen)
+    if (!/^[\u3400-\u9fff]+$/.test(sub)) continue
+    if (tonelessPinyin(sub) !== wPy) continue
+    if (!(i <= 2 || PUNCT_RE.test(t[i - 1]))) continue
+    if (t.startsWith('的', i + wLen)) continue
+    const rest = t.slice(i + wLen).replace(/^[\s，。！？、；：,.!?;:~～·]+/, '').trim()
+    return { command: rest, via: 'pinyin' }
+  }
+  return null
 }
 
 // —— 语音克隆 TTS——
@@ -2719,6 +2771,7 @@ export function apply(ctx, config) {
               // 唤醒词全权用户手填：留空=不听唤（不再回落人设名字；变体只是别名不算主词）。
               const wakeWordNow = String(config?.wakeWord || '').trim()
               const hit = wakeWordNow ? matchWake(text, wakeWordNow, config?.wakeWordVariants) : null
+              if (DEBUG_LOG) { try { appendFileSync(DESKTOP_LOG, `${new Date().toISOString()} wake text="${text}" word="${wakeWordNow}" variants="${config?.wakeWordVariants || ''}" hit=${hit ? hit.via + ' ' + JSON.stringify(hit.command) : 'null'}\n`) } catch {} }
               if (!hit) return sendJson(res, { hit: false, text })
               const now = Date.now()
               // 防重：原 8 秒硬冷却会吞掉「她答完话用户紧接着再喊」的接话——
@@ -2797,6 +2850,40 @@ export function apply(ctx, config) {
                 return sendJson(res, { ok: true, providerId: String(pv.id) })
               } catch (err) {
                 return sendJson(res, { ok: false, error: 'stt install: ' + (err?.message || String(err)) })
+              }
+            }
+            if (rest === 'pinyin/status') {
+              // 谐音拼音库（pinyin-pro）装没装、当前会话有没有成功加载。client 据此显示「已下载 / 未下载」。
+              const dest = join(HERE, '..', 'node_modules', 'pinyin-pro')
+              return sendJson(res, { ok: true, installed: existsSync(join(dest, 'package.json')), loaded: !!pinyinFn })
+            }
+            if (rest === 'pinyin/install' && req.method === 'POST') {
+              // 下载 pinyin-pro（谐音兜底的可选依赖）：npm 源 .tgz → tar 解压进 node_modules/pinyin-pro → loadPinyin() 即生效，无需重启。
+              // 没下它的用户不受影响：拼音兜底自动退避成「只认精确唤醒词 + 变体」。
+              try {
+                const nm = join(HERE, '..', 'node_modules')
+                const dest = join(nm, 'pinyin-pro')
+                if (existsSync(join(dest, 'package.json'))) {
+                  const loaded = await loadPinyin()
+                  return sendJson(res, { ok: true, already: true, loaded })
+                }
+                mkdirSync(nm, { recursive: true })
+                const tgz = join(nm, '.pinyin-pro.tgz')
+                await downloadFirst(PINYIN_TGZ_URLS, tgz, 0, null, null, 120000)
+                const tmp = join(nm, '.pinyin-pro-tmp')
+                rmSync(tmp, { recursive: true, force: true })
+                mkdirSync(tmp, { recursive: true })
+                await runTool('tar', ['-xf', tgz, '-C', tmp], HERE, 120000)
+                if (!existsSync(join(tmp, 'package'))) throw new Error('解压后没找到 package 目录')
+                rmSync(dest, { recursive: true, force: true })
+                renameSync(join(tmp, 'package'), dest)
+                rmSync(tmp, { recursive: true, force: true })
+                unlinkSync(tgz)
+                if (!existsSync(join(dest, 'package.json'))) throw new Error('装完没找到 package.json')
+                const loaded = await loadPinyin()
+                return sendJson(res, { ok: true, already: false, loaded })
+              } catch (err) {
+                return sendJson(res, { ok: false, error: 'pinyin install: ' + (err?.message || String(err)) })
               }
             }
             if (rest === 'tts/status') {
@@ -3349,11 +3436,13 @@ export function apply(ctx, config) {
       // 服务端只有这个上报才知道我在念；念完最后一报过期 10 秒即恢复。
       // 避让窗 10 秒→30 秒：正文回复普遍念超过 10 秒，某一跳没报上就撞成串门
       if (now - speakingAt < 30000) return guardSkip(petNameOf(config) + '正在念读，避让')
-      // 到点的天气/余额播报豁免「空闲未满/搭话冷却」两闸（不然会被随机搭话的节拍永远挤掉），
-      // 但勿扰、正在干活、念读避让、错峰、预算这些照旧——到点撞上也要排队。
+      // 到点的天气/余额播报只豁免「搭话冷却」一闸（不然会被随机搭话的节拍永远挤掉）；
+      // 「空闲未满」闸照吃——主人 2026-12-19 反馈：连续语音对话时天气/余额照样挤进来插话。
+      // 对话里 lastUserAt 一直是新的，收掉豁免后这两样被挡到对话结束 idleSec 秒之后才报。
+      // 勿扰、正在干活、念读避让、错峰、预算这些照旧——到点撞上也要排队。
       const weatherDue = weatherWant()
       const balanceDue = balanceWant()
-      if (!weatherDue && !balanceDue && now - lastUserAt < idleSec() * 1000) return guardSkip('空闲未满（' + Math.round((now - lastUserAt) / 1000) + '/' + idleSec() + 's）')
+      if (now - lastUserAt < idleSec() * 1000) return guardSkip('空闲未满（' + Math.round((now - lastUserAt) / 1000) + '/' + idleSec() + 's）')
       if (now - lastPushAt < 20000) return guardSkip('刚念过回复，错峰')
       if (!weatherDue && !balanceDue && now - lastProactiveAt < cooldownSec() * 1000) return guardSkip('搭话冷却中')
       if (events.filter((e) => e.type === 'proactive' && e.at > now - 3600000).length >= budget()) return guardSkip('一小时台词预算用完')

@@ -60,8 +60,9 @@ export const Config = Schema.object({
   // 醒（方案A 已生效：麦克风常驻听 → VAD 切段 → 复用 SenseVoice 转写 → 文字匹配唤醒词；零下载零新依赖）
   wakeWordEnabled: Schema.boolean().default(true).description('唤醒词（已生效：她平时安静干活，听到「唤醒词+话」才接话；念读和手动录音期间自动让位）'),
   wakeWord: Schema.string().default('助手').description('唤醒词（≤40 字，用户手填，不跟人设名字联动；留空=不听唤。必须在句首或停顿边界出现才算喊她，触发后 1.5 秒防重）'),
-  wakeWordVariants: Schema.string().default('小呀,小压,小丫,小牙')
-    .description('唤醒词变体（逗号分隔）：转写引擎常把唤醒词听成谐音（如「助手」→「小呀」），把这些别名填进来，听到任何一个都算喊她；留空=只认主词'),
+  // 变体默认留空（通用化）：谐音跟唤醒词走，写死一组谐音（小雅的「小呀/小压/小丫/小牙」）对别的唤醒词没用——留给用户按自己的唤醒词自填。
+  wakeWordVariants: Schema.string().default('')
+    .description('唤醒词变体（逗号分隔）：转写引擎常把唤醒词听成谐音（同音/近音的别字），把这些别名填进来，听到任何一个都算喊她；留空=只认主词'),
   wakeLang: Schema.union(['zh', 'en']).default('zh').description('唤醒词语言（现在按唤醒词文字自动判中英文，此项留作以后换 KWS 引擎时用）'),
   // 唤醒后会话方式：三个都是 .volatile() 保存即时生效。
   wakeMode: Schema.union(['once', 'chat']).default('once')

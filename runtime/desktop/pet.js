@@ -670,7 +670,10 @@
     setTimeout(async () => {
       try {
         // 念读中、或打字机还在吐字，每一跳都上报 speaking=1：服务端靠这个避让，别再派台词进来撞车
-        const r = await fetch(`${BASE}/state?since=${since}` + (isSpeakBusy() || typingActive ? '&speaking=1' : ''), { cache: 'no-store' })
+        // 续话耳张开（＝正录着主人的话、连续对话进行中）每一跳上报 mic=1：服务端麦闸靠这个在对话期间不派台词插话。
+        // 只认 follow 耳——唤醒耳是常驻裸听环境声，要是也算「麦开着」，主动搭话就永远没机会了。
+        const micOn = w.mode === 'follow' && !!w.stream
+        const r = await fetch(`${BASE}/state?since=${since}` + (isSpeakBusy() || typingActive ? '&speaking=1' : '') + (micOn ? '&mic=1' : ''), { cache: 'no-store' })
         if (r.ok) {
           const d = await r.json()
           //  正文念读全哑：先把「这一跳到底收到几个事件、都是什么类型」落到日志里，
@@ -1020,7 +1023,7 @@
     mode: 'wake',
     wakeSeg: false, // 这次张耳是「唤醒交接那一段」→ 送 ?wake=1 交服务端剥称呼
     followUntil: 0, // 续话窗口截止；到点自动回唤醒耳
-    chatEmpty: 0, // 连续模式连吃空转写的次数（≥3 就当背景噪音太吵，收麦）
+    chatEmpty: 0, // 连续模式连吃空转写的次数（仅作记录；收麦只随停止词或闲置闸 chatIdleSec）
     barSince: 0,
   }
   function wakeTeardown(discard) {
@@ -1136,13 +1139,12 @@
         keep = true
       } else if (!d.text) {
         if (chat) {
-          if (w.chatEmpty >= 2) {
-            setBubble('背景噪音有点大，先结束对话')
-            w.followUntil = 0
-          } else {
-            w.chatEmpty += 1
-            keep = true // 环境噪音切出空段：静默重开继续听
-          }
+          // 空转写一律只续听不收麦：麦克风只在停止词（或闲置闸 chatIdleSec）时关。
+          // 旧版连吃 3 段空就收麦（「背景噪音有点大，先结束对话」），但续话耳开了
+          // 回声消除＋降噪，等回答的空档里环境噪声常被切成空段——对话中途被误关。
+          // w.chatEmpty 仅作记录，不再触发收麦。
+          w.chatEmpty += 1
+          keep = true // 环境噪音切出空段：静默重开继续听
         }
       } else if (chat && matchStopWord(d.text, cfg.stopWords)) {
         setBubble('对话结束 ✓')
@@ -1309,7 +1311,7 @@
           if (followChat && !w.voiced) {
             w.discard = true // 一个字没录到，这段别发
             // 只有**真闲置**才收麦回唤醒耳；长句切段到点而窗口还在（chatIdleSec=0）→ 留着窗口重开继续听，
-            // 对齐网页版 client.js:1778（录满 vMax 没 voiced 只 discard，靠 chatEmpty 连吃三段才收）。
+            // 对齐网页版 client.js（录满 vMax 没 voiced 只 discard；空段只续听，收麦只随停止词/闲置闸）。
             if (idleOver) {
               w.followUntil = 0
               w.wakeSeg = false

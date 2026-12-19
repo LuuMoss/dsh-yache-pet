@@ -1730,7 +1730,7 @@ window.__ModuleLoader__.load({
           const wav = encodeWav(decoded)
           ac.close()
           // 单次段：转写即发（现行为不变）。chat 续话段先 ?raw=1 探测停止词；chat 唤醒段走 ?wake=1
-          // 交服务端剥词（SenseVoice 老把「助手」转成小呀/小鸭，客户端字面剥不干净——见 index.js matchWake）。
+          // 交服务端剥词（SenseVoice 常把唤醒词转成谐音（同音/近音的别字），客户端字面剥不干净——见 index.js matchWake）。
         const q =
           (sessionId ? '?session=' + encodeURIComponent(sessionId) : '') +
           (chat ? (sessionId ? '&' : '?') + (wakeSeg ? 'wake=1' : 'raw=1') : '')
@@ -1757,8 +1757,10 @@ window.__ModuleLoader__.load({
           } // 唤醒段：剥词发送与服务端应答都在 host 做，这里只续听
           else if (!d.text) {
             if (!chat) flash('转写为空：多半录的是静音，换个输入设备试试', 5000)
-            else if (chatEmptyRef.current >= 2) flash('背景噪音有点大，先结束对话', 4000) // 连吃三段没词：收麦回唤醒耳
             else {
+              // 空转写一律只续听不收麦：麦克风只在停止词（或闲置闸 chatIdleSec）时关。
+              // 旧版连吃 3 段空就收麦，但续话耳开了回声消除＋降噪，等回答的空档里
+              // 环境噪声常被切成空段——对话中途被误关。chatEmptyRef 仅作记录。
               chatEmptyRef.current += 1
               keepChatRef.current = true // 环境噪音切出空段：静默重开继续听
             }
@@ -4143,6 +4145,61 @@ window.__ModuleLoader__.load({
     // 签名对齐调用处 CARDS[tab](st, set, upd, checkUpdate, fonts, voiceSub, setVoiceSub, pi)：
     // 03:12 那版写成 (st, set, sub, setSub)，结果 sub 收到的是 upd、setSub 收到的是 checkUpdate
     // ——子页签点了不切换（永远回落 clone），还会顺手触发一次检查更新。这里按位补正。
+    // —— pinyin-pro 下载行（谐音兜底的可选依赖）——
+    // 想要谐音识别的用户点一下下载 pinyin-pro；不下载的用户不受影响（只认上面填的精确唤醒词 + 变体）。
+    // 状态走 /pinyin/status：installed=节点里有；loaded=本会话已成功 import（决定要不要重启）。
+    function PinyinInstallRow() {
+      const [info, setInfo] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [result, setResult] = useState('')
+      useEffect(() => {
+        let on = true
+        const poll = () => fetch(PREFIX + '/pinyin/status', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : Promise.reject())).then((d) => { if (on) setInfo(d) }).catch(() => {})
+        poll()
+        const t = setInterval(poll, 5000)
+        return () => { on = false; clearInterval(t) }
+      }, [])
+      const install = async () => {
+        setBusy(true)
+        setResult('')
+        try {
+          const r = await fetch(PREFIX + '/pinyin/install', { method: 'POST' })
+          const d = await r.json().catch(() => ({}))
+          if (!r.ok || d.ok === false) setResult('下载失败：' + (d.error || 'HTTP ' + r.status))
+          else if (d.loaded) setResult('✓ 下载完成，谐音识别已生效（无需重启）')
+          else setResult('✓ 已下载；重启 DSH 后谐音识别生效')
+          setInfo((p) => ({ ...(p || {}), installed: true, loaded: !!d.loaded }))
+        } catch (e) {
+          setResult('下载失败：' + (e?.message || e))
+        }
+        setBusy(false)
+      }
+      const installed = !!(info && info.installed)
+      const loaded = !!(info && info.loaded)
+      const badge = installed ? (loaded ? { text: '已下载 ✓', tone: 'ok' } : { text: '已下载·待重启' }) : { text: '未下载' }
+      return [
+        Row({
+          label: '谐音拼音库',
+          badge: badge.text,
+          badgeTone: badge.tone,
+          desc: installed
+            ? loaded
+              ? 'pinyin-pro 已就绪：唤醒词被听成同音/近音别字也能认出来（上面「唤醒词变体」仍可选填）。'
+              : 'pinyin-pro 已下载，重启 DSH 后谐音识别生效。'
+            : '可选依赖：下载后，唤醒词被转写引擎听成同音/近音别字也能凭读音认出来。不下载也完全不影响——只认上面「唤醒词」和「唤醒词变体」里填的字面词。',
+        }),
+        Row({
+          label: ' ',
+          children: MiniBtn({
+            text: busy ? '下载中…' : installed ? '重新下载' : '下载谐音拼音库',
+            disabled: busy,
+            onClick: install,
+          }),
+        }),
+        result ? Row({ label: '结果', desc: result }) : null,
+      ].filter(Boolean)
+    }
+
     function VoiceCard(st, set, _upd, _checkUpdate, _fonts, sub, setSub) {
       const cur = sub || 'clone'
       const SUBS = {
@@ -4154,8 +4211,9 @@ window.__ModuleLoader__.load({
             title: '唤醒词',
             children: [
               Row({ label: '启用唤醒', desc: '她平时安静干活，听到「唤醒词+话」才接话；说完静音自动发送，之后收麦还是继续聊看下面「对话模式」', children: Switch({ value: st.wakeWordEnabled !== false, onChange: (v) => set('wakeWordEnabled', v) }) }),
-              Row({ label: '唤醒词', badge: String(st.wakeWord || '').trim() ? '已生效 ✓' : '未填=不听唤', badgeTone: String(st.wakeWord || '').trim() ? 'ok' : 'warn', desc: '自己填一个词，不跟人设里的名字联动；句首或停顿后整词命中才算喊她（谐音用下面「唤醒词变体」补），留空=不听唤。失焦或回车保存', children: TxtCommit({ value: st.wakeWord || '', w: 120, placeholder: '例：小雅', onChange: (v) => set('wakeWord', v) }) }),
-              Row({ label: '唤醒词变体', badge: '已生效 ✓', badgeTone: 'ok', desc: '转写引擎常把唤醒词听成谐音（助手→小呀/小鸭），把能接受的别名逗号填进来，听到任何一个都算喊她；留空=只认主词。失焦或回车保存', children: TxtCommit({ value: st.wakeWordVariants || '', w: 200, placeholder: '例：小呀,小压,小丫', onChange: (v) => set('wakeWordVariants', v) }) }),
+              Row({ label: '唤醒词', badge: String(st.wakeWord || '').trim() ? '已生效 ✓' : '未填=不听唤', badgeTone: String(st.wakeWord || '').trim() ? 'ok' : 'warn', desc: '自己填一个词，不跟人设里的名字联动；句首或停顿后整词命中才算喊她（谐音用下面「唤醒词变体」补），留空=不听唤。失焦或回车保存', children: TxtCommit({ value: st.wakeWord || '', w: 120, placeholder: '', onChange: (v) => set('wakeWord', v) }) }),
+              Row({ label: '唤醒词变体', badge: '已生效 ✓', badgeTone: 'ok', desc: '转写引擎常把唤醒词听成谐音（同音/近音的别字），把能接受的别名用逗号填进来，听到任何一个都算喊她；留空=只认主词。失焦或回车保存', children: TxtCommit({ value: st.wakeWordVariants || '', w: 200, placeholder: '逗号分隔，填能接受的谐音别名', onChange: (v) => set('wakeWordVariants', v) }) }),
+              h(PinyinInstallRow, {}),
               // 唤醒后会话模式
               Row({
                 label: '对话模式',

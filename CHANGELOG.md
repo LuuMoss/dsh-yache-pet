@@ -3,6 +3,18 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.2.1] — 2026-12-19 (pre-release, not yet published)
+
+### Fixed
+- **Hardcoded wake-word variants no longer baked in** (`src/settings.js`): the `wakeWordVariants` setting used to ship a fixed homophone list that only made sense for one particular wake word. It now defaults to empty, and each user fills in the homophones for their own wake word; the settings description is made generic.
+- **Continuous voice conversation no longer closes the microphone early** (`runtime/desktop/pet.js`, `src/client.js`): the follow-up listening loop used to give up after three consecutive empty transcriptions, cutting a live conversation short whenever the transcriber sliced a silence or a noise burst. Empty segments now just re-open the microphone and keep listening; it closes only on the stop word or the idle timer.
+
+### Added
+- **Optional homophone wake-word matching** (`package.json`, `src/index.js`, `src/client.js`): a new optional dependency `pinyin-pro` (^3.29.5) lets the wake detector recognise the wake word by its pronunciation even when the transcriber writes it with a different character. The voice settings page gains a 「语音拼图库」 row with a one-click download button; the library is fetched on demand into a local `node_modules` and picked up without a restart. As an `optionalDependency`, installs that skip it are unaffected — wake-word matching simply falls back to literal / variant matching.
+
+### Changed
+- **The wake-word input placeholder is no longer hardcoded** (`src/client.js`): the wake-word field on the voice settings page used to echo the pet name as a placeholder; it is now blank, so no single persona name is baked into the generic plugin.
+
 ## [0.2.0] — 2026-12-14 (pre-release, not yet published)
 
 ### Added
