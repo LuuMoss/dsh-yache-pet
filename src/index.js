@@ -905,8 +905,8 @@ const HF_ENDPOINTS = ['https://huggingface.co', 'https://hf-mirror.com'] // 官�
 const GPU_REPO = 'LuuMoss/dsh-yache-pet' // GPU 加速包传 DSH 新仓 release（正本已放发布副本 release-assets\cuda-pack-v1）
 const GPU_TAG = 'cuda-pack-v1' // GPU 包用独立标签命名空间，不占插件版本 tag（主人 2026-12-07 定）
 const GPU_ASSET = 'yache-cuda-windows-x64.zip'
-const GPU_SHA256 = '1ca320a57126c62c50813c2f752b2855066ace244cb10835d36a4ed3f85b1d36' // 源码钉死，不读同源 metadata（同源校验自证无意义，Hermes 审查结论）
-const GPU_BYTES = 768440698
+const GPU_SHA256 = 'b9fca2c25083b8c400a0a89c2e67bb9d9ff233bab361367617fc8225af3acd41' // 源码钉死，不读同源 metadata（同源校验自证无意义，Hermes 审查结论）
+const GPU_BYTES = 768437785
 // 国内新用户裸装：官网 + 国内镜像逐个试（downloadFirst）。实测华为云直发 11062583 字节 206、npmmirror 302 跟随通、python.org 国内常 0 字节。
 const PY_EMBED_URLS = ['https://mirrors.huaweicloud.com/python/3.12.7/python-3.12.7-embed-amd64.zip', 'https://registry.npmmirror.com/-/binary/python/3.12.7/python-3.12.7-embed-amd64.zip', 'https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip']
 const PY_EMBED_BYTES = 11062583 // 华为云实测总长，钉死做下载完整性校验
