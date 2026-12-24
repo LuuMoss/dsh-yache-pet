@@ -139,6 +139,16 @@ window.__ModuleLoader__.load({
       for (const cb of micBusyListeners) cb(v)
     }
 
+    // 输入框活动槽展开信号（模块级）：Mic 摊开整行（念读/录音/转写）期间语音选项快捷面板让位。
+    // 用模块级信号+订阅门组件，注册进槽位的渲染函数自身零 hooks——不跟宿主组件的 hooks 顺序纠缠。
+    let slotActive = false
+    const slotActiveListeners = new Set()
+    function setSlotActive(v) {
+      if (slotActive === v) return
+      slotActive = v
+      for (const cb of slotActiveListeners) cb(v)
+    }
+
     // 主动搭话去重水位：桌宠自己搭的那句跨重挂/刷新只念一次。
     let lastSeenProactiveSeq = 0
     // 念读占用信号：念读开始置真、
@@ -208,6 +218,8 @@ window.__ModuleLoader__.load({
     }
     // Pet 挂上来的打断把手（用户在她念读时插话，Mic 要当场停她）；没挂上时是空函数。
     let speakInterrupt = () => {}
+    // Pet 挂上来的气泡把手（Mic 命中停止词时要桌宠弹打字机气泡）；Pet 没挂上时为 null。
+    let petBubbleOnly = null
     // 合成好的 WAV 抽一条 100ms 一档的 RMS 包络（解码在后台做，包络晚点到也没关系）。
     const buildSpeakEnv = async (blob) => {
       let ac = null
@@ -243,6 +255,35 @@ window.__ModuleLoader__.load({
       const norm = (s) => String(s).toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
       const a = norm(text)
       return !!a && String(list || '').split(/[,，、;；\n]+/).map(norm).some((w) => w && w === a)
+    }
+
+    // 发送路文字闸（同独立小窗 runtime\desktop\pet.js 同款）：
+    // 她自己的回声和垃圾段不能当成「用户的话」进会话：
+    // ① 假名垃圾段（STT 把轻声听成日文假名）直接丢；
+    // ② 跟她最近念过的话（应答语/回复正文/台词）高度重叠的段当自己的回声丢。
+    const recentSpoken = []
+    const rememberSpoken = (t) => {
+      const s = String(t || '').replace(/\s+/g, '')
+      if (!s) return
+      recentSpoken.push({ s, at: Date.now() })
+      while (recentSpoken.length > 8) recentSpoken.shift()
+    }
+    const sendGateEcho = (t) => {
+      const s = String(t || '').replace(/\s+/g, '')
+      if (!s) return true
+      const kana = (s.match(/[぀-ヿ]/g) || []).length
+      const hanzi = (s.match(/[一-鿿]/g) || []).length
+      if (kana > 0 && hanzi < 4) return true // 假名垃圾：轻声被听成日文
+      if (hanzi === 0 && !/[A-Za-z0-9]/.test(s)) return true // 纯标点/符号垃圾
+      for (const r of recentSpoken) {
+        if (Date.now() - r.at > 120000) continue
+        if (s.includes(r.s) || r.s.includes(s)) return true
+        const chars = new Set(s)
+        let inter = 0
+        for (const c of chars) if (r.s.includes(c)) inter++
+        if (inter / chars.size > 0.85) return true
+      }
+      return false
     }
 
     // 唤醒→输入框交接信号（模块级，单向：唤醒耳 → 输入框麦克风）：
@@ -702,6 +743,28 @@ window.__ModuleLoader__.load({
         o += 2
       }
       return new Uint8Array(buf)
+    }
+
+    // 送检前峰值归一化：唤醒耳/输入框麦/体检的录音常常太轻（实测峰值只有 ~0.016），
+    // SenseVoice 在轻声音上会幻觉日文假名或空字符串。编码前把峰值抬到 0.3——
+    // 只提不压（够响或纯静音的段不动），增益封顶 10 倍免得纯底噪一起放大。
+    function normalizeGain(audioBuffer) {
+      let peak = 0
+      for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+        const d = audioBuffer.getChannelData(c)
+        for (let i = 0; i < d.length; i++) {
+          const a = Math.abs(d[i])
+          if (a > peak) peak = a
+        }
+      }
+      if (peak <= 1e-4) return
+      const g = 0.3 / peak
+      if (g <= 1) return
+      const capped = Math.min(10, g)
+      for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+        const d = audioBuffer.getChannelData(c)
+        for (let i = 0; i < d.length; i++) d[i] *= capped
+      }
     }
 
     // 注意：Menu 是被 Pet 直接调用的普通函数（不是 React 组件），内部**不能用 hooks**——
@@ -1727,6 +1790,7 @@ window.__ModuleLoader__.load({
           const ab = await blob.arrayBuffer()
           const ac = new AudioContext({ sampleRate: 16000 })
           const decoded = await ac.decodeAudioData(ab)
+          normalizeGain(decoded)
           const wav = encodeWav(decoded)
           ac.close()
           // 单次段：转写即发（现行为不变）。chat 续话段先 ?raw=1 探测停止词；chat 唤醒段走 ?wake=1
@@ -1765,25 +1829,33 @@ window.__ModuleLoader__.load({
               keepChatRef.current = true // 环境噪音切出空段：静默重开继续听
             }
           } // 连续模式空转写=没词，处理见上
-          else if (chat && matchStopWord(d.text, CFG.stopWords)) flash('对话结束 ✓', 2000) // 停止词：不发不续，麦克风就此关上
+          else if (chat && matchStopWord(d.text, CFG.stopWords)) {
+            flash('对话结束 ✓', 2000)
+            if (cfg.bubbleEnabled && petBubbleOnly) petBubbleOnly('对话结束 ✓') // 停止词：不发不续，麦克风就此关上 + 桌宠气泡应一声
+          }
           else if (chat) {
             chatEmptyRef.current = 0
-            // 不是停止词 → 走 /follow 发进会话，然后自动重开麦克风继续听（你一句她一句）。
-            let f = {}
-            try {
-              const fr = await fetch(PREFIX + '/follow' + (sessionId ? '?session=' + encodeURIComponent(sessionId) : ''), {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ text: d.text }),
-              })
-              f = await fr.json().catch(() => ({}))
-            } catch (e) {
-              f = { followError: String(e?.message || e) }
-            }
-            if (f.followError) flash('转写好了但没发进会话：' + f.followError, 6000)
-            else {
+            // 她自己的回声或假名垃圾（STT 听轻声）：不发进会话，只续听
+            if (sendGateEcho(d.text)) {
               keepChatRef.current = true
-              flash('已发送 ✓', 1500)
+            } else {
+              // 不是停止词 → 走 /follow 发进会话，然后自动重开麦克风继续听（你一句她一句）。
+              let f = {}
+              try {
+                const fr = await fetch(PREFIX + '/follow' + (sessionId ? '?session=' + encodeURIComponent(sessionId) : ''), {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ text: d.text }),
+                })
+                f = await fr.json().catch(() => ({}))
+              } catch (e) {
+                f = { followError: String(e?.message || e) }
+              }
+              if (f.followError) flash('转写好了但没发进会话：' + f.followError, 6000)
+              else {
+                keepChatRef.current = true
+                flash('已发送 ✓', 1500)
+              }
             }
           } else if (d.followError) flash('转写好了但没发进会话：' + d.followError, 6000)
           else flash('已发送 ✓', 1500)
@@ -2168,6 +2240,124 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // —— 语音选项快捷面板（移植 Hermes portal-voice-options-menu）——
+    // 麦克风旁一颗小钮，点开浮层：唤醒词 / 念读回复 两个开关 + 语音设置入口。
+    // 与右键菜单「语音」、设置页同源同路（PUT /settings 单字段 + cfgSet + loadCfg），
+    // 窗口内桌宠与独立小窗桌宠下一次 /config 轮询自动同步——不新增同步通道。
+    function VoiceQuick() {
+      const cfg = useConfig()
+      const [open, setOpen] = useState(false)
+      const toggle = (key) => {
+        const next = CFG[key] === false
+        cfgSet({ [key]: next })
+        fetch(PREFIX + '/settings', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ [key]: next }),
+        })
+          .then(() => void loadCfg())
+          .catch(() => {})
+      }
+      const row = (label, key, hintOn, hintOff) => {
+        const on = cfg[key] !== false
+        return h(
+          'div',
+          { style: { padding: '7px 12px', display: 'flex', flexDirection: 'column', gap: 2 } },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14 } },
+            h('span', { style: { fontSize: 13 } }, label),
+            Switch({ value: on, onChange: () => toggle(key) }),
+          ),
+          h('span', { style: { fontSize: 11, color: '#8a8f9c' } }, on ? hintOn : hintOff),
+        )
+      }
+      const sliderIcon = h(
+        'svg',
+        { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' },
+        h('line', { x1: 4, y1: 7, x2: 20, y2: 7 }),
+        h('circle', { cx: 14, cy: 7, r: 2.4 }),
+        h('line', { x1: 4, y1: 12, x2: 20, y2: 12 }),
+        h('circle', { cx: 9, cy: 12, r: 2.4 }),
+        h('line', { x1: 4, y1: 17, x2: 20, y2: 17 }),
+        h('circle', { cx: 15, cy: 17, r: 2.4 }),
+      )
+      return h(
+        'span',
+        { style: { position: 'relative', display: 'inline-flex' } },
+        h(
+          'button',
+          {
+            type: 'button',
+            title: '语音选项',
+            onMouseDown: (e) => e.preventDefault(),
+            onClick: () => setOpen((v) => !v),
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 28,
+              height: 28,
+              padding: 0,
+              borderRadius: 8,
+              cursor: 'pointer',
+              border: 'none',
+              background: 'transparent',
+              color: open ? '#fbbf24' : 'inherit',
+            },
+          },
+          sliderIcon,
+        ),
+        open ? h('span', { style: { position: 'fixed', inset: 0, zIndex: 9998 }, onClick: () => setOpen(false) }) : null,
+        open
+          ? h(
+              'div',
+              {
+                style: {
+                  position: 'absolute',
+                  right: 0,
+                  bottom: 34,
+                  zIndex: 9999,
+                  minWidth: 230,
+                  background: '#1b1e27',
+                  border: '1px solid rgba(255,255,255,0.12)',
+                  borderRadius: 10,
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+                  padding: '4px 0',
+                  color: '#e8eaed',
+                },
+                onClick: (e) => e.stopPropagation(),
+              },
+              row('唤醒词', 'wakeWordEnabled', `说「${String(cfg.wakeWord || '雅澈')}」即可开始`, '她安静干活，不接语音'),
+              h('div', { style: { height: 1, background: 'rgba(255,255,255,0.1)', margin: '4px 12px' } }),
+              row('念读回复', 'speakReplies', '她回话时出声念', '关掉＝只打字不出声'),
+              h('div', { style: { height: 1, background: 'rgba(255,255,255,0.1)', margin: '4px 12px' } }),
+              h(
+                'div',
+                {
+                  style: { padding: '7px 12px', fontSize: 12, cursor: 'pointer', color: '#a5b4fc' },
+                  onClick: () => {
+                    setOpen(false)
+                    openSettings()
+                  },
+                },
+                '语音设置 ›',
+              ),
+            )
+          : null,
+      )
+    }
+
+    // 门组件：订阅展开信号，摊开期间藏起自己、空闲恢复。单独成组件＝hooks 落在自己身上。
+    function VoiceQuickGate() {
+      const [active, setActive] = useState(slotActive)
+      useEffect(() => {
+        slotActiveListeners.add(setActive)
+        return () => slotActiveListeners.delete(setActive)
+      }, [])
+      return active ? null : h(VoiceQuick)
+    }
+
     // 挂载层一刀切：独立窗口模式与网页桌宠二选一——
     // 选了独立窗口，下面这一整只 PetInner 根本不挂载，所有 effect（事件轮询、念读、唤醒耳、
     // 待机动作调度、声纹、鼠标互动）一个都不跑；物理上不可能出声，不靠零散判断去拦。
@@ -2437,6 +2627,7 @@ window.__ModuleLoader__.load({
         if (mutedRef.current || !sayOn || !cfgRef.current.ttsEnabled) return null
         const t = stripMarkdown(stripEmoji(text))
         if (!t) return null
+        rememberSpoken(t) // 记进回声账本：发送路闸门靠它认「她自己的话被录回去」
         // 主动搭话也走克隆嗓：我试过让她搭话用浏览器系统嗓，省是省了，
         // 但桌宠整个味道就没了——音色是她的脸，绝不能换。所以搭话照走 GPU 克隆，
         // 代价用 release=1 兜：她那句一念完当场退显存，不占着我的 Q8 常驻撞 OOM。
@@ -2585,6 +2776,7 @@ window.__ModuleLoader__.load({
           }
         }, 45)
       }
+      petBubbleOnly = bubbleOnly // 挂气泡把手给 Mic 的停止词用（见模块级 petBubbleOnly）
       const typewrite = (text, spoken, channel) => {
         clearInterval(typeTimer.current)
         clearTimeout(hideTimer.current)
@@ -2906,6 +3098,7 @@ window.__ModuleLoader__.load({
             const ab = await blob.arrayBuffer()
             const ac = new AudioContext({ sampleRate: 16000 })
             const decoded = await ac.decodeAudioData(ab)
+            normalizeGain(decoded)
             const wav = encodeWav(decoded)
             ac.close()
             const r = await fetch(PREFIX + '/wakeword' + (w.gate ? '?interrupted=1' : ''), {
@@ -2933,6 +3126,12 @@ window.__ModuleLoader__.load({
                   typewrite(ack) // 不开麦：照常打字 + 念一遍
                 }
               }
+            } else if (matchStopWord(d.text, CFG.stopWords)) {
+              // 停止词（平移独立小窗 pet.js:1149 续话耳那道闸）：窗内唤醒耳也认整句
+              // 停止词 → 气泡应一声并收耳；重新拨唤醒词开关才再张耳。
+              if (cfgRef.current.bubbleEnabled) bubbleOnly('对话结束 ✓') // 打字机气泡，跟输入框麦那条路一致
+              w.armed = false
+              teardown(true)
             }
           } catch (e) {
             console.warn('[yache唤醒] 送检失败：' + (e?.message || e))
@@ -3957,6 +4156,7 @@ window.__ModuleLoader__.load({
           const ab = await blob.arrayBuffer()
           const ac = new AudioContext({ sampleRate: 16000 })
           const decoded = await ac.decodeAudioData(ab)
+          normalizeGain(decoded)
           const wav = encodeWav(decoded)
           ac.close()
           const r = await fetch(PREFIX + '/transcribe?raw=1', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: wav })
@@ -5204,7 +5404,26 @@ window.__ModuleLoader__.load({
         // priority:-1＝压过官方语音输入插件（它占默认 priority 0）。单槽位按「最低优先级渲染」，
         // 这样桌宠这只话筒显示、官方语音输入让位隐藏，两者并存不撞车（修 m03357 同步冲突）。
         ctx.slots.inject('conversation.input.activity', () =>
-          ctx.slots.register({ name: 'conversation.input.activity', id: 'yache-mic', order: 999, priority: -1 }, Mic),
+          ctx.slots.register(
+            { name: 'conversation.input.activity', id: 'yache-mic', order: 999, priority: -1 },
+            (props) =>
+              // 念读/录音/转写期间 Mic 摊开整行控制条，再塞 VoiceQuick 会挤——展开态藏起它（见 setSlotActive）。
+              // display:contents＝这层壳不进布局，Mic 的整行和门组件直接做槽位容器的 flex 子项，
+              // 跟没加壳之前一模一样（inline-flex 壳会把 width:100% 的展开行缩成内容宽，挤成一团）。
+              h(
+                'span',
+                { style: { display: 'contents' } },
+                Mic(
+                  Object.assign({}, props, {
+                    onActiveChange: (v) => {
+                      setSlotActive(v)
+                      props.onActiveChange?.(v)
+                    },
+                  }),
+                ),
+                h(VoiceQuickGate),
+              ),
+          ),
         )
         // 正文晚点亮的气泡渲染（认领只在延时>0 时才开，见上面 mountReveal；视图常驻无副作用——
         // 没有我们的节点时这个 key 不会被渲染）。

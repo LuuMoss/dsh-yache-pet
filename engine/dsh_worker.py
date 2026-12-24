@@ -360,6 +360,9 @@ _POLYPHONES = [
         ("重买", "chóng买"),
         ("重播", "chóng播"),
         ("重报", "chóng报"),
+        ("重打", "chóng打"),  # 12-21 主人纠正: 重打(再打/重打一遍)=chóng二声
+        ("重汉化", "chóng汉化"),  # 12-21 主人纠正: 重汉化(重新汉化)=chóng二声
+        ("重说", "chóng说"),  # 12-21 主人纠正: 重说(再说一遍)=chóng二声
 
         ("重复", "chóng复"),
         ("调研", "diào研"),
@@ -490,7 +493,37 @@ def normalize_polyphones(text):
     return text
 
 
+# ---------------------------------------------------------------------------
+# 念读硬闸（2026-12-24 移植自 yache worker.py 的 strip_english @4302288）：
+# 语义=主人 12-23 批准「中文为主」——英文字母/单词（GPU、Python、API）照念，
+# 网址、文件路径、代码块、命令原文剥掉，防克隆嗓念到它们时串成英文嗓。
+# 位置：normalize_all 内最先跑——下方 normalize_symbols 会把 / 和 | 换成逗号，
+# 不在它之前剥，URL 的 :// 与路径的 / 全被吃掉，下面两条正则全部失明。
+# ---------------------------------------------------------------------------
+
+_ZH_STRIP_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_ZH_STRIP_PATH = re.compile(
+    r"[^\s\uff0c\u3002\uff1b\uff1a\u3001\uff01\uff1f\u2026\uff08\uff09\u300a\u300b\"'\u201c\u201d\u2018\u2019]*[\\/][^\s\uff0c\u3002\uff1b\uff1a\u3001\uff01\uff1f\u2026\uff08\uff09\u300a\u300b\"'\u201c\u201d\u2018\u2019]*")
+_ZH_STRIP_FILE = re.compile(r"[A-Za-z][A-Za-z0-9_\-]*\.[A-Za-z][A-Za-z0-9_\-]*")
+_ZH_EMPTY_BRACKETS = re.compile(
+    r"[\uff08(\[\{\u3010\u300a][\s\uff0c\u3001\u00b7\u2026\-]*[\)\uff09\]\}\u3011\u300b]")
+_ZH_DUP_PUNCT = re.compile(
+    r"([\uff0c\u3002\uff1b\uff1a\u3001\uff01\uff1f\u2026])[\uff0c\u3002\uff1b\uff1a\u3001\uff01\uff1f\u2026\s]*\1")
+
+
+def strip_english(text):
+    out = _ZH_STRIP_URL.sub(" ", text or "")
+    out = _ZH_STRIP_PATH.sub(" ", out)
+    out = _ZH_STRIP_FILE.sub(" ", out)
+    # 放宽版（yache 12-23）：英文单词不再剥、照念；只剥网址/路径/文件名。
+    out = _ZH_EMPTY_BRACKETS.sub("", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = _ZH_DUP_PUNCT.sub(r"\1", out)
+    return out.strip()
+
+
 def normalize_all(text):
+    text = strip_english(text)  # 念读硬闸，必须先于 normalize_symbols 吃斜杠
     return normalize_polyphones(normalize_numbers(normalize_units(normalize_times(normalize_symbols(text)))))
 
 

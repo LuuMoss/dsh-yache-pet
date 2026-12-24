@@ -231,6 +231,7 @@
     if (!sayOn || muted || cfg.ttsEnabled === false) return null
     const t = stripMd(stripEm(text))
     if (!t) return null
+    rememberSpoken(t) // 记进回声账本：发送路闸门靠它认「她自己的话被录回去」
     if (cfg.ttsCloneEnabled === false) return speakSys(t, onEnd)
     setSpeakBusy(true) // 占坑趁早：合成首枪最长 60 秒，这段真空期别让动作和搭话挤进来
     let dead = false
@@ -1004,6 +1005,54 @@
     }
     return new Uint8Array(buf)
   }
+  // —— 送检前峰值归一化 + 发送路文字闸 ——
+  // 同网页版 src/client.js:722-739 同源：轻声录音会让 SenseVoice 幻觉日文假名或空串；
+  // 编码前把峰值抬到 0.3——只提不压（够响或纯静音的段不动），增益封顶 10 倍免得纯底噪一起放大。
+  function normalizeGain(audioBuffer) {
+    let peak = 0
+    for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+      const d = audioBuffer.getChannelData(c)
+      for (let i = 0; i < d.length; i++) {
+        const a = Math.abs(d[i])
+        if (a > peak) peak = a
+      }
+    }
+    if (peak <= 1e-4) return
+    const g = 0.3 / peak
+    if (g <= 1) return
+    const capped = Math.min(10, g)
+    for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+      const d = audioBuffer.getChannelData(c)
+      for (let i = 0; i < d.length; i++) d[i] *= capped
+    }
+  }
+  // 她自己的回声和垃圾段不能当成「用户的话」进会话：
+  // ① 假名垃圾段（STT 把轻声听成日文假名）直接丢；
+  // ② 跟她最近念过的话（应答语/回复正文/台词）高度重叠的段当自己的回声丢。
+  const recentSpoken = []
+  const rememberSpoken = (t) => {
+    const s = String(t || '').replace(/\s+/g, '')
+    if (!s) return
+    recentSpoken.push({ s, at: Date.now() })
+    while (recentSpoken.length > 8) recentSpoken.shift()
+  }
+  const sendGateEcho = (t) => {
+    const s = String(t || '').replace(/\s+/g, '')
+    if (!s) return true
+    const kana = (s.match(/[぀-ヿ]/g) || []).length
+    const hanzi = (s.match(/[一-鿿]/g) || []).length
+    if (kana > 0 && hanzi < 4) return true // 假名垃圾：轻声被听成日文
+    if (hanzi === 0 && !/[A-Za-z0-9]/.test(s)) return true // 纯标点/符号垃圾
+    for (const r of recentSpoken) {
+      if (Date.now() - r.at > 120000) continue
+      if (s.includes(r.s) || r.s.includes(s)) return true
+      const chars = new Set(s)
+      let inter = 0
+      for (const c of chars) if (r.s.includes(c)) inter++
+      if (inter / chars.size > 0.85) return true
+    }
+    return false
+  }
   const w = {
     armed: false,
     arming: false,
@@ -1066,6 +1115,7 @@
     const ab = await blob.arrayBuffer()
     const ac = new AudioContext({ sampleRate: 16000 })
     const decoded = await ac.decodeAudioData(ab)
+    normalizeGain(decoded) // 送检前提轻声：不然 SenseVoice 拿轻声幻觉假名（同网页版 client.js 定案）
     const wav = encodeWav(decoded)
     ac.close()
     return wav
@@ -1151,26 +1201,31 @@
         w.followUntil = 0 // 停止词：不发不续，麦克风就此关上
       } else if (chat) {
         w.chatEmpty = 0
-        let f = {}
-        try {
-          const fr = await fetch(`${BASE}/follow`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ text: d.text }),
-          })
-          f = await fr.json().catch(() => ({}))
-        } catch (e) {
-          f = { followError: String(e?.message || e) }
-        }
-        if (f.followError) setBubble('转写好了但没发进会话：' + f.followError)
-        else {
+        // 她自己的回声或假名垃圾（STT 听轻声）：不发进会话，只续听
+        if (sendGateEcho(d.text)) {
           keep = true
-          setBubble('已发送 ✓')
-        }
-        // 没发进会话也只提示不收麦
-        if (f.followError) {
-          w.chatEmpty = 0
-          keep = true
+        } else {
+          let f = {}
+          try {
+            const fr = await fetch(`${BASE}/follow`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ text: d.text }),
+            })
+            f = await fr.json().catch(() => ({}))
+          } catch (e) {
+            f = { followError: String(e?.message || e) }
+          }
+          if (f.followError) setBubble('转写好了但没发进会话：' + f.followError)
+          else {
+            keep = true
+            setBubble('已发送 ✓')
+          }
+          // 没发进会话也只提示不收麦
+          if (f.followError) {
+            w.chatEmpty = 0
+            keep = true
+          }
         }
       } else if (d.followError) setBubble('转写好了但没发进会话：' + d.followError)
       else setBubble('已发送 ✓')
@@ -1200,6 +1255,10 @@
     // 唤醒段多让一道回声尾窗：念完 900ms 内余音还没散，这时张耳录进去的全是她自己。
     const follow = Date.now() < w.followUntil
     if (!follow && (isSpeakBusy() || echoTail() || flying)) return
+    // 唤醒交接段也让一道回声尾窗：应答「我在呢您说」念完那一刻余音还没散，
+    // 这时张耳会把尾音录进去转写、当用户的话发进会话（m00926 那串回声漏的就是这条：
+    // 应答念完 250ms 就交接张耳，余音被转写成「亲爱的老爹我在呢您说」）。
+    if (follow && w.wakeSeg && echoTail()) return
     if (Date.now() < w.cooldownUntil || Date.now() < w.retryAt) return
     w.arming = true
     w.mode = follow ? 'follow' : 'wake'

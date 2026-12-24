@@ -3,6 +3,20 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.2.2] — 2026-12-24 (pre-release, not yet published)
+
+### Added
+- **Voice-options quick panel in the chat input bar** (`src/client.js`): a small slider button next to the microphone opens a popover with two switches — wake word and read-aloud replies — plus a 「语音设置 ›」 entry. Same config path as the right-click menu and the settings page (single-field `PUT /settings`); the in-window pet and the standalone-window pet pick the change up on their next `/config` poll. The button hides itself while the microphone row is expanded.
+- **Three polyphonic reading corrections** (`engine/dsh_worker.py`): 重打 / 重汉化 / 重说 now read as chóng (second tone), per the owner's 12-21 corrections.
+
+### Fixed
+- **Echo / garbage send gate on both follow-up send paths** (`runtime/desktop/pet.js`, `src/client.js`): a transcribed follow-up that is pure kana garbage (SenseVoice hallucinating Japanese kana on quiet or noise segments) or that mirrors the pet's own just-spoken text is dropped instead of being sent into the conversation; the wake-handoff segment likewise ignores echo tails. Read-aloud gain is normalized so synthesized replies are neither too quiet nor too loud.
+- **Kana garbage on wake commands** (`src/index.js`): a wake hit whose command holds fewer than four Han characters (e.g. 「まま。ま妈。まあまあ。」) is treated as a wake-only shout — the microphone re-opens for the next attempt instead of pushing the garbage into the chat box.
+
+### Changed
+- **GPU pack re-pin** (`src/index.js`): the cuda-pack-v1 asset sha256 / byte count now match the current release artifact.
+- **Package line-endings normalized to LF**: every text file in the release zip is now LF; v0.2.1 had shipped 44 files with CRLF working-tree endings. Packaging now stages from git blob bytes so package ≡ repository.
+
 ## [0.2.1] — 2026-12-19 (pre-release, not yet published)
 
 ### Fixed
