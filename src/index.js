@@ -1588,6 +1588,41 @@ function findElectron() {
   return cands.map((p) => (p ? String(p).trim() : '')).find((p) => p && existsSync(p)) || ''
 }
 
+// —— 自足化：只装本插件、本机没有 DSH electron 运行时的用户，首次开小窗自动下载一份到 ~/.dsh/electron ——
+// 全部复用现成件：downloadFirst（多镜像逐个试/断点续传/慢速看门狗）+ tar 解压（Win10+ 自带 bsdtar 认 zip，
+// 跟 python-embed / GPU 资源同款），不引任何新依赖。版本钉死 43.3.0＝本机实测能跑的那版；总长钉死做跨源完整性校验。
+const ELECTRON_VER = '43.3.0'
+const ELECTRON_ZIP = 'electron-v' + ELECTRON_VER + '-win32-x64.zip'
+const ELECTRON_BYTES = 144396349 // npmmirror 与 GitHub releases 两个源实测总长一致
+const ELECTRON_URLS = [
+  'https://registry.npmmirror.com/-/binary/electron/' + ELECTRON_VER + '/' + ELECTRON_ZIP,
+  'https://github.com/electron/electron/releases/download/v' + ELECTRON_VER + '/' + ELECTRON_ZIP,
+]
+let electronState = { phase: 'idle', completedBytes: 0, totalBytes: ELECTRON_BYTES, error: '' }
+async function ensureElectron(log) {
+  let exe = findElectron()
+  if (exe) { electronState.phase = 'ready'; return exe }
+  if (electronState.phase === 'downloading') return '' // 已在下，别重复触发
+  const dir = join(homedir(), '.dsh', 'electron')
+  const zip = join(process.env.TEMP || join(homedir(), 'AppData', 'Local', 'Temp'), 'yache-electron-' + ELECTRON_VER + '.zip')
+  electronState = { phase: 'downloading', completedBytes: 0, totalBytes: ELECTRON_BYTES, error: '' }
+  try {
+    log?.('开始下载 Electron ' + ELECTRON_VER + '（约 138MB）…')
+    await downloadFirst(ELECTRON_URLS, zip, ELECTRON_BYTES, (done, total) => { electronState.completedBytes = done; if (total) electronState.totalBytes = total }, null, 20 * 60 * 1000, log)
+    mkdirSync(dir, { recursive: true }) // tar -C 不自建目标目录，先建好
+    log?.('解压到 ' + dir + ' …')
+    await runTool('tar', ['-xf', zip, '-C', dir], dir, 5 * 60 * 1000)
+    exe = findElectron()
+    electronState = { phase: exe ? 'ready' : 'error', completedBytes: 0, totalBytes: ELECTRON_BYTES, error: exe ? '' : '解压后仍找不到 electron.exe' }
+    log?.(exe ? 'Electron 就绪：' + exe : electronState.error)
+  } catch (e) {
+    electronState = { phase: 'error', completedBytes: 0, totalBytes: ELECTRON_BYTES, error: String(e?.message || e) }
+    log?.('Electron 自动下载失败：' + electronState.error)
+  }
+  try { unlinkSync(zip) } catch {}
+  return exe
+}
+
 export const inject = ['webServer', 'sessionController', 'llm', 'connection']
 
 // STT 服务没挂载时的统一文案（只这一条路，别各写各的）：ctx.speechToText 不在 = 用户没开 DSH 官方「语音输入」bundle。
@@ -2258,7 +2293,15 @@ export function apply(ctx, config) {
   function deskStart() {
     if (deskChild && !deskChild.killed && deskChild.exitCode === null) return { ok: true, already: true, pid: deskChild.pid }
     const exe = findElectron()
-    if (!exe) return { ok: false, error: '找不到 Electron 运行时（试 DSH_YACHE_ELECTRON / DSH_PET_ELECTRON_PATH 指定，或先让 dsh-pet 装一份 ~/.dsh/electron/electron.exe）' }
+    if (!exe) {
+      // 自足化：没装 Electron 就后台自动下载（首次约138MB），下完自动重开小窗——
+      // 不让只装了本插件的用户卡在「找不到 Electron 运行时」。下载进度落 DESKTOP_LOG，electronState 供前端轮询。
+      if (electronState.phase !== 'downloading') {
+        const elog = (m) => { try { if (DEBUG_LOG) appendFileSync(DESKTOP_LOG, `${new Date().toISOString()} [electron] ${m}\n`) } catch {} }
+        ensureElectron(elog).then((got) => { if (got) { try { deskStart() } catch {} } })
+      }
+      return { ok: false, downloading: electronState.phase === 'downloading', error: electronState.phase === 'error' ? 'Electron 自动下载失败：' + electronState.error : '首次使用：正在自动下载 Electron 运行时（约 138MB），下完会自动打开小窗…' }
+    }
     if (!existsSync(DESKTOP_MAIN)) return { ok: false, error: '缺 ' + DESKTOP_MAIN }
     const base = deskOrigin()
     if (!base) return { ok: false, error: 'webServer 端口还没就绪，稍等一下再开' }
@@ -3246,7 +3289,19 @@ export function apply(ctx, config) {
               const op = (url.searchParams.get('op') || '').toLowerCase()
               if (req.method === 'POST' && op === 'start') return sendJson(res, deskStart())
               if (req.method === 'POST' && op === 'stop') return sendJson(res, deskStop())
-              return sendJson(res, { running: !!deskChild, pid: deskChild ? deskChild.pid : 0, error: deskErr, main: DESKTOP_MAIN, pos: DESKTOP_POS, exe: findElectron() })
+              // 设置页「⬇ 下载 Electron 运行时」按钮（主人 m01482 拍板）：手动触发跟首次开小窗同一条 ensureElectron
+              // （国内镜像 npmmirror 优先、官方源备用、断点续传）。进度靠 GET /desktop 的 dl 字段给前端轮询；
+              // 下完 findElectron() 验证，找到 electron.exe 才置 ready——前端灯翻绿＝安装成功。
+              if (req.method === 'POST' && op === 'download') {
+                const got = findElectron()
+                if (got) return sendJson(res, { ok: true, ready: true, exe: got })
+                if (electronState.phase !== 'downloading') {
+                  const elog = (m) => { try { if (DEBUG_LOG) appendFileSync(DESKTOP_LOG, `${new Date().toISOString()} [electron] ${m}\n`) } catch {} }
+                  ensureElectron(elog).catch(() => {})
+                }
+                return sendJson(res, { ok: true, downloading: true })
+              }
+              return sendJson(res, { running: !!deskChild, pid: deskChild ? deskChild.pid : 0, error: deskErr, main: DESKTOP_MAIN, pos: DESKTOP_POS, exe: findElectron(), dl: { phase: electronState.phase, completedBytes: electronState.completedBytes, totalBytes: electronState.totalBytes, error: electronState.error } })
             }
             if (rest === 'settings-open' && req.method === 'POST') {
               // 独立小窗「⚙️ 设置…」（m00913 定案）：一个请求两件事——

@@ -3,6 +3,17 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.2.3] — 2026-12-26 (pre-release, not yet published)
+
+### Added
+- **One-click Electron runtime download from the settings page** (`src/index.js`, `src/client.js`): the standalone mini window needs an Electron runtime; previously you either reused the copy bundled with DSH desktop or pointed the environment variable `DSH_YACHE_ELECTRON` at one — a rough edge for newcomers. A new "Electron runtime" row sits under "Standalone window mode": when the runtime is missing it shows a **⬇ Download** button that pulls Electron 43.3.0 (npmmirror CN mirror first, GitHub fallback; resumable, byte-pinned), extracts and verifies in place, and the mini window opens right away. The row is a state machine — detecting… / not installed / downloading xx% / ready ✓ / failed (with reason) — with a live percentage and a retry button.
+- **Download progress on the desktop status route** (`src/index.js`): `GET /desktop` now exposes `dl:{phase,completedBytes,totalBytes,error}`, and a new `POST /desktop?op=download` starts or resumes the download (idempotent: answers ready when the runtime already exists).
+
+### Fixed
+- **Download state no longer freezes after a first failure** (`src/index.js`): the status object was a `const` reassigned per phase, so after the first failure the row stayed stuck in the failed state forever. It is now a mutable binding with re-entrance protection: failures retry and retries resume from the byte offset.
+
+### Changed
+- **The standalone-window-mode row description points at the download button** (`src/client.js`): the description no longer lists environment-variable paths; it tells the user a missing runtime can be downloaded from the row below — shorter copy, shorter path.
 ## [0.2.2] — 2026-12-24 (pre-release, not yet published)
 
 ### Added

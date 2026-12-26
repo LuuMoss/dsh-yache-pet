@@ -4027,7 +4027,7 @@ window.__ModuleLoader__.load({
           Row({ label: '初始位置', desc: '改这里她就跟着换角；同一个角下拖过的位置会被记住（独立小窗与窗口内都一样）', children: Sel({ value: st.windowPosition || 'bottom-right', options: [{ value: 'bottom-right', label: '右下角' }, { value: 'bottom-left', label: '左下角' }, { value: 'top-right', label: '右上角' }, { value: 'top-left', label: '左上角' }], onChange: (v) => set('windowPosition', v) }) }),
           Row({
             label: '独立窗口模式',
-            desc: '二选一的总开关：开着=助手只在独立小窗里活动（网页里这一整只彻底不挂载，念读/搭话/动作/唤醒耳全归小窗那份）；关着=她回到 DSH 窗口里，小窗自动收掉。要本机有 Electron 运行时（~/.dsh/electron/electron.exe，dsh-pet 装过就有；或用环境变量 DSH_YACHE_ELECTRON 指一个）',
+            desc: '二选一的总开关：开着=助手只在独立小窗里活动（网页里这一整只彻底不挂载，念读/搭话/动作/唤醒耳全归小窗那份）；关着=她回到 DSH 窗口里，小窗自动收掉。要本机有 Electron 运行时（没有就点下面「Electron 运行时」那行一键下载）',
             children: [
               Switch({ value: st.desktopWindowEnabled === true, onChange: (v) => set('desktopWindowEnabled', v) }),
               // 只在「独立窗口模式＝开」时出现这两个按钮：二选一模式下临时开窗/收窗
@@ -4055,7 +4055,55 @@ window.__ModuleLoader__.load({
                 : []),
             ],
           }),
+          h(ElectronDepRow),
         ],
+      })
+    }
+    // Electron 运行时下载行（主人 m01482 拍板：「独立窗口模式」下面放个依赖下载按钮并验证是否安装成功）：
+    // 真组件（自带 useState）→ 必须经 h() 挂载（同上面 TtsPanel 那条规矩）。状态与进度全读 GET /desktop：
+    // exe＝服务端 findElectron() 验证结果；dl＝electronState 下载进度。验证语义＝下完后服务端
+    // 找到 electron.exe 才把 phase 置 ready——这行灯翻绿「已就绪 ✓」＝安装成功。
+    function ElectronDepRow() {
+      const [info, setInfo] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const grab = () => fetch(PREFIX + '/desktop', { cache: 'no-store' }).then((r) => r.json()).then((d) => setInfo(d)).catch(() => {})
+      useEffect(() => { grab() }, [])
+      const dl = (info && info.dl) || {}
+      const downloading = dl.phase === 'downloading'
+      useEffect(() => {
+        if (!downloading) return
+        const t = setInterval(grab, 1500) // 下载时每 1.5s 轮一次进度（跟 TTS 安装任务同节奏）
+        return () => clearInterval(t)
+      }, [downloading])
+      const start = async () => {
+        setBusy(true)
+        await fetch(PREFIX + '/desktop?op=download', { method: 'POST' }).catch(() => {})
+        await grab() // 立刻捞一次，把状态翻成「下载中」
+        setBusy(false)
+      }
+      const exe = info ? String(info.exe || '') : ''
+      const pct = dl.totalBytes ? Math.round(((dl.completedBytes || 0) / dl.totalBytes) * 100) : 0
+      const mb = (n) => ((Number(n) || 0) / 1048576).toFixed(1)
+      const badge = !info ? { text: '检测中…' } : exe ? { text: '已就绪 ✓', tone: 'ok' } : downloading ? { text: '下载中 ' + pct + '%' } : dl.phase === 'error' ? { text: '下载失败' } : { text: '未安装' }
+      return Row({
+        label: 'Electron 运行时',
+        badge: badge.text,
+        badgeTone: badge.tone,
+        desc: !info
+          ? '正在检测独立小窗运行时…'
+          : exe
+            ? '已就位：' + exe + ' —— 独立小窗直接可用，无需下载'
+            : downloading
+              ? '正在下载 Electron 运行时（' + mb(dl.completedBytes) + ' / ' + mb(dl.totalBytes) + ' MB），下完自动解压并验证…'
+              : dl.phase === 'error'
+                ? '上次下载失败：' + (dl.error || '未知原因') + '。再点一次重试，已下载的部分会断点续传'
+                : '独立小窗需要它（约 138MB）：点「下载」走国内镜像 npmmirror、官方源备用、断点续传；下完自动解压到 ~/.dsh/electron 并验证 electron.exe 就位',
+        children: !info || exe || downloading ? null : MiniBtn({
+          text: dl.phase === 'error' ? '重新下载' : '⬇ 下载 Electron 运行时',
+          title: '下载 Electron 43.3.0 运行时（约 138MB，国内镜像优先、官方源备用），自动解压并验证',
+          disabled: busy,
+          onClick: start,
+        }),
       })
     }
     // 桌面外观卡：先建好空壳，用户要加哪些桌面设置选项随时说，我往里填。
