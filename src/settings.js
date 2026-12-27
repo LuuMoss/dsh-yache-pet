@@ -121,6 +121,7 @@ export const Config = Schema.object({
     .volatile(),
   ttsEngineDir: Schema.string().default('').description('模型目录（空=自动读引擎数据文件 tts_base_dir；也可指定本机现成的模型目录复用）'),
   ttsEngineSrc: Schema.string().default('').description('引擎脚本目录（空=自动 <插件目录>\\engine）'),
+  silentMode: Schema.boolean().default(false).description('静默执行（总闸）：打开＝她整只安静——念读链路全哑、设置页/快捷面板/右键菜单里念读相关开关全变灰（数值保留、关掉恢复）；唤醒词不受影响'),
   ttsEnabled: Schema.boolean().default(true).description('启用念读（克隆和系统嗓子都关=只打字）'),
 
   // 三条输出通道（①③已生效；②主动搭话阶段2 接入后生效）

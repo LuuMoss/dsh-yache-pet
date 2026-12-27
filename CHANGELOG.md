@@ -3,6 +3,18 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.2.4] — 2026-12-27 (pre-release, not yet published)
+
+### Fixed
+- **修复人设那块跟 DSH 系统内置人设表的对接事宜**（`src/index.js`）：新增 `yache:persona` 官方系统提示段——人设改走 DSH 官方系统提示通道、由插件每轮自行注入：AGENT.md 非空时每轮注入全局人格（设置页保存下轮即生效、免重启；空则官方自动撤段）。剥注释/判空/花括号压缩/截断保护均为插件自行实现。
+- **关掉静默开关后正文气泡立即恢复全文展开**（`src/client.js`）：样式 effect 的依赖数组补上 `silentMode`，收起 CSS 与点击监听当场清干净，不再残留到下一轮。
+
+### Added
+- **静默执行总闸 `silentMode`**（`src/index.js`、`src/client.js`、`src/settings.js`、`runtime/desktop/pet.js`、`runtime/desktop/pet.html`）：注册官方系统提示段 `yache:silent-mode`（order 300；关＝回空串、官方撤段）。打开＝她整只安静：念读链路全哑（client / 独立小窗双端 sayOn 总闸），设置页、快捷面板、右键菜单里念读相关开关与档位全变灰（数值保留、关掉恢复），助手正文气泡收成细灰条（🤫 执行记录·点击展开）；唤醒词和打字不受影响。
+
+### Changed
+- **DSH 0.4 兼容**（`package.json`）：`@deepseek-ai/dsh-llm` peer 区间加宽为 `^0.2.0-rc.1 || ^0.3.0-rc.1 || ^0.4.0-rc.1`——0.4.0-rc.1 桌面端提供 dsh-llm 0.4.0-rc.1，旧区间会按 incompatible-version 拒载；其根入口照旧导出 `createUserMessage` / `BlockAssembler`，源码零改动。
+
 ## [0.2.3] — 2026-12-26 (pre-release, not yet published)
 
 ### Added

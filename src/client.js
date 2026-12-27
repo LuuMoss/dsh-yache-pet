@@ -51,6 +51,7 @@ window.__ModuleLoader__.load({
       wakeWord: '助手',
       speakReplies: true,
       speakProactive: true,
+      silentMode: false,
       bubbleEnabled: true,
       bubbleTyping: true,
       ttsEnabled: true,
@@ -833,7 +834,8 @@ window.__ModuleLoader__.load({
         second = [
           item(props.muted ? '取消静音' : '静音', props.onMute, false),
           tog('唤醒词', 'wakeWordEnabled'),
-          tog('念读回复', 'speakReplies'),
+          item('静默执行', () => props.onToggle('silentMode'), CFG.silentMode === true),
+          CFG.silentMode === true ? dis('念读回复（静默执行中）') : tog('念读回复', 'speakReplies'),
           drill('voice.mode', '对话模式'),
         ]
       } else if (sub === 'behavior' || sub.indexOf('behavior.') === 0) {
@@ -2258,16 +2260,16 @@ window.__ModuleLoader__.load({
           .then(() => void loadCfg())
           .catch(() => {})
       }
-      const row = (label, key, hintOn, hintOff) => {
-        const on = cfg[key] !== false
+      // on 由调用方算好传进来（默开键 !==false、默关键 ===true），dis=灰显不能点（静默执行打开时念读回复行用）
+      const row = (label, key, on, hintOn, hintOff, dis) => {
         return h(
           'div',
-          { style: { padding: '7px 12px', display: 'flex', flexDirection: 'column', gap: 2 } },
+          { style: { padding: '7px 12px', display: 'flex', flexDirection: 'column', gap: 2, opacity: dis ? 0.45 : 1, pointerEvents: dis ? 'none' : 'auto' } },
           h(
             'div',
             { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14 } },
             h('span', { style: { fontSize: 13 } }, label),
-            Switch({ value: on, onChange: () => toggle(key) }),
+            Switch({ value: on, onChange: () => toggle(key), disabled: dis }),
           ),
           h('span', { style: { fontSize: 11, color: '#8a8f9c' } }, on ? hintOn : hintOff),
         )
@@ -2328,9 +2330,11 @@ window.__ModuleLoader__.load({
                 },
                 onClick: (e) => e.stopPropagation(),
               },
-              row('唤醒词', 'wakeWordEnabled', `说「${String(cfg.wakeWord || '雅澈')}」即可开始`, '她安静干活，不接语音'),
+              row('唤醒词', 'wakeWordEnabled', cfg.wakeWordEnabled !== false, `说「${String(cfg.wakeWord || '雅澈')}」即可开始`, '她安静干活，不接语音'),
               h('div', { style: { height: 1, background: 'rgba(255,255,255,0.1)', margin: '4px 12px' } }),
-              row('念读回复', 'speakReplies', '她回话时出声念', '关掉＝只打字不出声'),
+              row('静默执行', 'silentMode', cfg.silentMode === true, '她整只安静：念读全哑、相关设置变灰', '打开后念读相关开关全变灰（关掉即恢复）'),
+              h('div', { style: { height: 1, background: 'rgba(255,255,255,0.1)', margin: '4px 12px' } }),
+              row('念读回复', 'speakReplies', cfg.speakReplies !== false, '她回话时出声念', '关掉＝只打字不出声', !!cfg.silentMode),
               h('div', { style: { height: 1, background: 'rgba(255,255,255,0.1)', margin: '4px 12px' } }),
               h(
                 'div',
@@ -2623,7 +2627,7 @@ window.__ModuleLoader__.load({
       const speak = (text, onEnd, onAudio, channel) => {
         // 通道分开管：主动搭话吃「念主动搭话」，回话吃「念回复正文」；
         // 念读起不来时 typewrite 会退成定速打字，所以只关念读仍会在气泡里把话打完。
-        const sayOn = channel === 'proactive' ? cfgRef.current.speakProactive : cfgRef.current.speakReplies
+        const sayOn = !cfgRef.current.silentMode && (channel === 'proactive' ? cfgRef.current.speakProactive : cfgRef.current.speakReplies)
         if (mutedRef.current || !sayOn || !cfgRef.current.ttsEnabled) return null
         const t = stripMarkdown(stripEmoji(text))
         if (!t) return null
@@ -3799,8 +3803,9 @@ window.__ModuleLoader__.load({
           max: o.max,
           step: o.step,
           value: o.value,
+          disabled: !!o.disabled,
           onChange: (e) => o.onChange(Number(e.target.value)),
-          style: { width: 150, accentColor: ACCENT },
+          style: { width: 150, accentColor: ACCENT, cursor: o.disabled ? 'default' : 'pointer' },
         }),
         h('span', { style: { fontSize: 12, width: 40, textAlign: 'right', opacity: 0.7 } }, o.fmt ? o.fmt(o.value) : String(o.value)),
       )
@@ -4302,31 +4307,34 @@ window.__ModuleLoader__.load({
         : vt === 'voicedesign'
           ? (String(st.ttsInstruct || '').trim() ? '设计嗓 · ' + String(st.ttsInstruct).trim() : '（未填声音描述）')
           : (voiceName ? '克隆音色 · ' + voiceName : '系统嗓（浏览器占位）')
+      // 静默执行总闸（m01914 定案）：打开＝念读相关开关/档位全变灰（数值保留、关掉恢复）
+      const si = st.silentMode === true
       return Card({
         icon: '🔊',
         title: 'TTS语音合成',
         children: [
-          Row({ label: '启用念读', desc: '总开关；关掉=只打字不出声', children: Switch({ value: st.ttsEnabled !== false, onChange: (v) => set('ttsEnabled', v) }) }),
-          Row({ label: '念回复正文', desc: '她回话时出声念（关掉＝只打字不出声；气泡上写哪版文字仍由下面那行定）', children: Switch({ value: st.speakReplies !== false, onChange: (v) => set('speakReplies', v) }) }),
+          Row({ label: '静默执行', desc: '总闸：打开＝她整只安静——念读链路全哑，下面念读相关的开关和档位全部变灰（数值保留、关掉即恢复）；唤醒词和打字不受影响', children: Switch({ value: si, onChange: (v) => set('silentMode', v) }) }),
+          Row({ label: '启用念读', desc: '总开关；关掉=只打字不出声', disabled: si, children: Switch({ value: st.ttsEnabled !== false, disabled: si, onChange: (v) => set('ttsEnabled', v) }) }),
+          Row({ label: '念回复正文', desc: '她回话时出声念（关掉＝只打字不出声；气泡上写哪版文字仍由下面那行定）', disabled: si, children: Switch({ value: st.speakReplies !== false, disabled: si, onChange: (v) => set('speakReplies', v) }) }),
           // 原来在「桌宠外观」卡里叫「回复怎么念给你听」，跟这卡的「念回复正文」撞名， 定案搬过来并改名。
-          Row({ label: '气泡和念读用哪版文字', desc: '（推荐「气泡只写人设话」）「都用官方原文」＝气泡和耳朵都照用户发给我的原文，字跟音逐字同步；「气泡只写人设话」＝聊天框照旧看官方长答案，气泡和耳朵只走用人设浓缩的那一段（字跟这段音逐字走；转述最多等 8 秒，超时或拿不到模型就照原文）。不管上面「念回复正文」开没开，气泡写什么由这里定；转述多花一次 LLM、走会话同款模型，官方会话日志永远不动', children: Sel({ value: st.replyPersonaMode || 'speak', options: [{ value: 'official', label: '都用官方原文' }, { value: 'speak', label: '气泡只写人设话（推荐）' }], onChange: (v) => set('replyPersonaMode', v) }) }),
+          Row({ label: '气泡和念读用哪版文字', desc: '（推荐「气泡只写人设话」）「都用官方原文」＝气泡和耳朵都照用户发给我的原文，字跟音逐字同步；「气泡只写人设话」＝聊天框照旧看官方长答案，气泡和耳朵只走用人设浓缩的那一段（字跟这段音逐字走；转述最多等 8 秒，超时或拿不到模型就照原文）。不管上面「念回复正文」开没开，气泡写什么由这里定；转述多花一次 LLM、走会话同款模型，官方会话日志永远不动', disabled: si, children: Sel({ value: st.replyPersonaMode || 'speak', disabled: si, options: [{ value: 'official', label: '都用官方原文' }, { value: 'speak', label: '气泡只写人设话（推荐）' }], onChange: (v) => set('replyPersonaMode', v) }) }),
           // 汇报详细度：把「照原样压短」升级成「她思考后汇报 + 给建议」，这里选长度骨架。
-          Row({ label: '汇报详细度', desc: '她消化完那段答复后念多长（只在「气泡只写人设话」下生效）。「只汇报」＝挑重点三句，最快；「汇报＋建议」＝推荐，她判断完还会加一行「建议：」告诉用户下一步该做什么；「汇报＋建议＋风险」＝最全，慢一点。三档都是同一次模型调用，不会多花一轮；她念前会先想一会儿，所以越全等得越久（最多 20 秒），来不及就照原文念', children: Sel({ value: st.speakBriefDetail || 'standard', options: [{ value: 'brief', label: '只汇报（最快）' }, { value: 'standard', label: '汇报＋建议（推荐）' }, { value: 'expanded', label: '汇报＋建议＋风险（最全）' }], onChange: (v) => set('speakBriefDetail', v) }) }),
-          Row({ label: '桌宠念读带声纹', desc: '她念读时，聊天输入框里那条声纹也跟着她的嘴动（跟录音共用同一条波，样式照下面「录音声纹样式」）。她的声音是真从合成音频里量出来的，回落系统嗓时按字数走柔和伪波；关掉＝只有录音时才出波。开关即时生效，不用重启', children: Switch({ value: st.speakWave !== false, onChange: (v) => set('speakWave', v) }) }),
-          Row({ label: '念读语速', desc: '她念得多快（推荐 1.00×＝原速）：拖动即时生效、不用点保存，音调不会变高变低。觉得她念太快就拖到 0.90×，想快点听完拖到 1.20×', children: Slide({ min: 0.6, max: 1.5, step: 0.05, value: Number(st.ttsSpeed ?? 1), fmt: (v) => Number(v).toFixed(2) + '×', onChange: (v) => set('ttsSpeed', v) }) }),
+          Row({ label: '汇报详细度', desc: '她消化完那段答复后念多长（只在「气泡只写人设话」下生效）。「只汇报」＝挑重点三句，最快；「汇报＋建议」＝推荐，她判断完还会加一行「建议：」告诉用户下一步该做什么；「汇报＋建议＋风险」＝最全，慢一点。三档都是同一次模型调用，不会多花一轮；她念前会先想一会儿，所以越全等得越久（最多 20 秒），来不及就照原文念', disabled: si, children: Sel({ value: st.speakBriefDetail || 'standard', disabled: si, options: [{ value: 'brief', label: '只汇报（最快）' }, { value: 'standard', label: '汇报＋建议（推荐）' }, { value: 'expanded', label: '汇报＋建议＋风险（最全）' }], onChange: (v) => set('speakBriefDetail', v) }) }),
+          Row({ label: '桌宠念读带声纹', desc: '她念读时，聊天输入框里那条声纹也跟着她的嘴动（跟录音共用同一条波，样式照下面「录音声纹样式」）。她的声音是真从合成音频里量出来的，回落系统嗓时按字数走柔和伪波；关掉＝只有录音时才出波。开关即时生效，不用重启', disabled: si, children: Switch({ value: st.speakWave !== false, disabled: si, onChange: (v) => set('speakWave', v) }) }),
+          Row({ label: '念读语速', desc: '她念得多快（推荐 1.00×＝原速）：拖动即时生效、不用点保存，音调不会变高变低。觉得她念太快就拖到 0.90×，想快点听完拖到 1.20×', disabled: si, children: Slide({ min: 0.6, max: 1.5, step: 0.05, value: Number(st.ttsSpeed ?? 1), fmt: (v) => Number(v).toFixed(2) + '×', disabled: si, onChange: (v) => set('ttsSpeed', v) }) }),
           // 正文晚点亮：
           // 拖动即时生效（volatile，跟「念读语速」同一挂法：set → loadCfg → cfgListeners 推新值 → 当场认领/交还）。
-          Row({ label: '交流框正文晚几秒出现', desc: '实验项（推荐先用 0）：显存紧张时她念读要比正文晚几秒，正文太早出现就跟念读脱节。拖到 N 秒＝她答完后正文压 N 秒才亮出来，跟桌宠念读对齐；0＝立即出现、完全不接管。拖动即时生效不用重启。注意：接管期间这条气泡由桌宠插件绘制（代码块和表格比官方朴素），工具执行过程仍实时可见；改回 0 立刻交还官方渲染', children: Slide({ min: 0, max: 30, step: 1, value: Math.round(Number(st.replyRevealDelaySec ?? 0)), fmt: (v) => (Math.round(Number(v)) <= 0 ? '不延时' : Math.round(Number(v)) + ' 秒'), onChange: (v) => set('replyRevealDelaySec', Math.round(Number(v))) }) }),
+          Row({ label: '交流框正文晚几秒出现', desc: '实验项（推荐先用 0）：显存紧张时她念读要比正文晚几秒，正文太早出现就跟念读脱节。拖到 N 秒＝她答完后正文压 N 秒才亮出来，跟桌宠念读对齐；0＝立即出现、完全不接管。拖动即时生效不用重启。注意：接管期间这条气泡由桌宠插件绘制（代码块和表格比官方朴素），工具执行过程仍实时可见；改回 0 立刻交还官方渲染', children: Slide({ min: 0, max: 30, step: 1, value: Math.round(Number(st.replyRevealDelaySec ?? 0)), disabled: si, fmt: (v) => (Math.round(Number(v)) <= 0 ? '不延时' : Math.round(Number(v)) + ' 秒'), onChange: (v) => set('replyRevealDelaySec', Math.round(Number(v))) }), disabled: si }),
           Row({ label: '当前音色', desc: curVoice }),
           Row({ label: '引擎实际使用', desc: selected }),
           rec ? Row({ label: '推荐（按当前音色+空闲显存）', desc: rec.text, title: rec.reason }) : null,
           Row({ label: '空闲显存', desc: hasNv ? (freeVram != null ? freeVram + ' MiB' : '—') : '无 NVIDIA 显卡（CPU 模式）' }),
-          Row({ label: '量化档位', desc: '音质和显存的取舍（推荐：空闲显存 2.5G 以上选「高画质 Q8_0」，不够就选「省显存 Q4_K_M」，拿不准选「智能」让引擎按当前显存自己挑）。选完点下面「保存合成配置」，引擎下次念读生效', children: Sel({ value: quant, options: [{ value: 'auto', label: '智能（按空闲显存自动选）' }, { value: 'q8_0', label: '高画质 · Q8_0' }, { value: 'q4_k_m', label: '省显存 · Q4_K_M' }], onChange: (v) => setQuant(v) }) }),
-          Row({ label: '计算后端', desc: '用哪块算力合成（推荐「自动」：有 NVIDIA 显卡就走 GPU，速度最快）。「GPU（CUDA）」只对 N 卡有效；「CPU」慢好几倍，但把显存全让给别的应用。选完点下面「保存合成配置」', children: Sel({ value: device, options: [{ value: 'auto', label: '自动（GPU 优先）' }, { value: 'cuda', label: 'GPU（CUDA）' }, { value: 'cpu', label: 'CPU' }], onChange: (v) => setDevice(v) }) }),
+          Row({ label: '量化档位', desc: '音质和显存的取舍（推荐：空闲显存 2.5G 以上选「高画质 Q8_0」，不够就选「省显存 Q4_K_M」，拿不准选「智能」让引擎按当前显存自己挑）。选完点下面「保存合成配置」，引擎下次念读生效', disabled: si, children: Sel({ value: quant, disabled: si, options: [{ value: 'auto', label: '智能（按空闲显存自动选）' }, { value: 'q8_0', label: '高画质 · Q8_0' }, { value: 'q4_k_m', label: '省显存 · Q4_K_M' }], onChange: (v) => setQuant(v) }) }),
+          Row({ label: '计算后端', desc: '用哪块算力合成（推荐「自动」：有 NVIDIA 显卡就走 GPU，速度最快）。「GPU（CUDA）」只对 N 卡有效；「CPU」慢好几倍，但把显存全让给别的应用。选完点下面「保存合成配置」', disabled: si, children: Sel({ value: device, disabled: si, options: [{ value: 'auto', label: '自动（GPU 优先）' }, { value: 'cuda', label: 'GPU（CUDA）' }, { value: 'cpu', label: 'CPU' }], onChange: (v) => setDevice(v) }) }),
           // 语速行不放这里：它是 volatile 即时生效项，跟上面两个开关挨在一起更顺手（见「念回复正文」下面那行）；
           // 下面三项（量化档/计算后端/念读稳定度/模型常驻）都要等新引擎进程，共用那颗「保存合成配置」按钮。
-          Row({ label: '念读稳定度', desc: '嗓子稳不稳（推荐 0.3＝引擎默认）：调小＝音色几乎不飘但语调偏平，调大＝更活泼但容易一句换一个音色（听着像别人在念）。选完点下面「保存合成配置」', children: Sel({ value: temp, options: [{ value: '0.15', label: '最稳 · 0.15' }, { value: '0.2', label: '偏稳 · 0.2' }, { value: '0.3', label: '推荐 · 0.3（引擎默认）' }, { value: '0.45', label: '活泼 · 0.45' }], onChange: (v) => setTemp(v) }) }),
-          Row({ label: '模型常驻', desc: '念完一句后模型在显存里等多久再放手。选「即时退（0 秒）」＝每句念完当场退显存、绝不跟本地大模型抢资源，代价是隔一会儿再念要先重载 3~6 秒；选长的＝随叫随到，代价是显存一直占着（高画质档约 1.5G）。 定的两档新选项都在这儿。选完点下面「保存合成配置」', children: Sel({ value: resident, options: [{ value: '0', label: '即时退 · 0 秒（念完当场退显存）' }, { value: '15', label: '极省 · 15 秒' }, { value: '60', label: '省显存 · 60 秒' }, { value: '300', label: '推荐 · 300 秒' }, { value: '600', label: '十分钟 · 600 秒' }, { value: '1800', label: '半小时 · 1800 秒' }], onChange: (v) => setResident(v) }) }),
+          Row({ label: '念读稳定度', desc: '嗓子稳不稳（推荐 0.3＝引擎默认）：调小＝音色几乎不飘但语调偏平，调大＝更活泼但容易一句换一个音色（听着像别人在念）。选完点下面「保存合成配置」', disabled: si, children: Sel({ value: temp, disabled: si, options: [{ value: '0.15', label: '最稳 · 0.15' }, { value: '0.2', label: '偏稳 · 0.2' }, { value: '0.3', label: '推荐 · 0.3（引擎默认）' }, { value: '0.45', label: '活泼 · 0.45' }], onChange: (v) => setTemp(v) }) }),
+          Row({ label: '模型常驻', desc: '念完一句后模型在显存里等多久再放手。选「即时退（0 秒）」＝每句念完当场退显存、绝不跟本地大模型抢资源，代价是隔一会儿再念要先重载 3~6 秒；选长的＝随叫随到，代价是显存一直占着（高画质档约 1.5G）。 定的两档新选项都在这儿。选完点下面「保存合成配置」', disabled: si, children: Sel({ value: resident, disabled: si, options: [{ value: '0', label: '即时退 · 0 秒（念完当场退显存）' }, { value: '15', label: '极省 · 15 秒' }, { value: '60', label: '省显存 · 60 秒' }, { value: '300', label: '推荐 · 300 秒' }, { value: '600', label: '十分钟 · 600 秒' }, { value: '1800', label: '半小时 · 1800 秒' }], onChange: (v) => setResident(v) }) }),
           Row({ label: '', children: [
             MiniBtn({ text: busy ? '保存中…' : '保存合成配置', disabled: busy || !dirty, onClick: save }),
             dirty && !busy ? h('span', { style: { fontSize: 11, color: '#fbbf24' } }, '有改动未保存') : null,
@@ -4603,7 +4611,7 @@ window.__ModuleLoader__.load({
           Row({ label: '勿扰时段', desc: '如 23:00-08:00，留空=全天不勿扰；这期间她不主动搭话（支持跨零点，写 23:00-08:00 这种就对）', children: Txt({ value: st.quietHours || '', w: 140, placeholder: '23:00-08:00', onChange: (v) => set('quietHours', v) }) }),
           Row({ label: '主动搭话冷却', children: Slide({ min: 10, max: 600, step: 10, value: st.proactiveCooldownSec ?? 120, fmt: (v) => v + 's', onChange: (v) => set('proactiveCooldownSec', v) }) }),
           Row({ label: '空闲才搭话', desc: '多久没动静她才主动搭一句（秒）。推荐 180＝3 分钟；设小了搭得勤，设大了清净', children: Slide({ min: 30, max: 1800, step: 30, value: Math.min(1800, Math.max(30, Number(st.proactiveIdleSec) || 180)), fmt: (v) => Math.round(v) + ' 秒', onChange: (v) => set('proactiveIdleSec', v) }) }),
-          Row({ label: '念主动搭话', desc: '她主动搭那句要不要出声（关掉＝只出气泡不出声）。你开着录音转写时她一句都不搭', children: Switch({ value: st.speakProactive !== false, onChange: (v) => set('speakProactive', v) }) }),
+          Row({ label: '念主动搭话', desc: '她主动搭那句要不要出声（关掉＝只出气泡不出声）。你开着录音转写时她一句都不搭', disabled: st.silentMode === true, children: Switch({ value: st.speakProactive !== false, disabled: st.silentMode === true, onChange: (v) => set('speakProactive', v) }) }),
           Row({ label: '碎碎念', desc: '她主动搭话的台词就是这里现编的（一句约 30 字，很省）；关掉后她不再自己找话搭', children: Switch({ value: st.llmLinesEnabled !== false, onChange: (v) => set('llmLinesEnabled', v) }) }),
           Row({ label: '台词预算/小时', children: Slide({ min: 1, max: 30, step: 1, value: st.llmLineBudgetPerHour ?? 6, onChange: (v) => set('llmLineBudgetPerHour', v) }) }),
           Row({ label: '输出预算保底', desc: '她每说一句话，模型可用的说话额度下限（大致按字数算）。有的模型会先在心里打一大段草稿，把额度烧光、正文一个字不剩——这个保底保证额度永远够她把话说出来，对任何引擎都生效；不打草稿的模型也不会因此多说什么。推荐 4096', children: Slide({ min: 128, max: 32000, step: 128, value: Math.min(32000, Math.max(128, Number(st.llmMaxTokens) || 4096)), fmt: (v) => v + ' 字', onChange: (v) => set('llmMaxTokens', v) }) }),
@@ -5180,6 +5188,22 @@ window.__ModuleLoader__.load({
           // 悬到行外 gutter（探针 m02503：行左边距 ~84px，64px 头像＋12 间隙放得下）。
           if (cfg.deskAvatarAssistant) css += '[data-chat-flow-kind="assistant-step"]{position:relative;}[data-chat-flow-kind="assistant-step"]::before{background-image:url("' + imgSrc(cfg.deskAvatarAssistant) + '");' + av + 'position:absolute;left:-' + (size + 12) + 'px;top:0;margin-bottom:0;}'
         }
+        // 静默执行（m02398 定案）：助手正文气泡收成细灰条（🤫 执行记录·点击展开），
+        // 收起式隐藏——字不丢，点一下展开看全文，再点收起；开关关掉＝规则不注入＝恢复普通气泡。
+        if (cfg.silentMode === true) {
+          css += '[data-chat-flow-kind="assistant-step"]:not(.yache-open){max-height:22px;overflow:hidden;opacity:.6;cursor:pointer;position:relative;}'
+          css += '[data-chat-flow-kind="assistant-step"]:not(.yache-open)::after{content:"🤫 执行记录·点击展开";position:absolute;right:6px;top:1px;font-size:10px;color:#fbbf24;background:rgba(0,0,0,.4);border-radius:8px;padding:1px 7px;pointer-events:none;}'
+          css += '[data-chat-flow-kind="assistant-step"].yache-open{opacity:1;}'
+          if (window.__yacheSilentClick) document.removeEventListener('click', window.__yacheSilentClick, true)
+          window.__yacheSilentClick = (e) => {
+            const el = e.target && e.target.closest ? e.target.closest('[data-chat-flow-kind="assistant-step"]') : null
+            if (el) el.classList.toggle('yache-open')
+          }
+          document.addEventListener('click', window.__yacheSilentClick, true)
+        } else if (window.__yacheSilentClick) {
+          document.removeEventListener('click', window.__yacheSilentClick, true)
+          window.__yacheSilentClick = null
+        }
         styleEl.textContent = css
         // JS 兜底：类名哈希随 DSH 版本变，按位置＋尺寸启发式打透所有布局层（全部 !important 硬压 DSH 自带样式）
         if (wall || glass) {
@@ -5431,7 +5455,7 @@ window.__ModuleLoader__.load({
         // 调试徽标已摘除：清掉可能残留的旧徽标元素
         const oldDbg = document.getElementById('yache-desk-debug')
         if (oldDbg) oldDbg.remove()
-      }, [cfg.deskWallpaperEnabled, cfg.deskWallpaperImage, cfg.deskWallpaperBlur, cfg.deskWallpaperScrim, cfg.deskGlassEnabled, cfg.deskGlassBlur, cfg.deskGlassOpacity, cfg.deskGlassTint, cfg.deskBubbleEnabled, cfg.deskBubbleBlur, cfg.deskBubbleDepth, cfg.deskBubbleBorder, cfg.deskBubbleComposerOpacity, cfg.deskBubbleComposerTint, cfg.deskBubbleMeOpacity, cfg.deskBubbleMeTint, cfg.deskBubbleAiOpacity, cfg.deskBubbleAiTint, cfg.deskBubbleSideBlur, cfg.deskBubbleSideOpacity, cfg.deskBubbleSideTint, cfg.deskBubbleNewOpacity, cfg.deskBubbleNewTint, cfg.deskAvatarEnabled, cfg.deskAvatarMe, cfg.deskAvatarAssistant, cfg.deskAvatarSize, cfg.deskAvatarRadius])
+      }, [cfg.deskWallpaperEnabled, cfg.deskWallpaperImage, cfg.deskWallpaperBlur, cfg.deskWallpaperScrim, cfg.deskGlassEnabled, cfg.deskGlassBlur, cfg.deskGlassOpacity, cfg.deskGlassTint, cfg.deskBubbleEnabled, cfg.deskBubbleBlur, cfg.deskBubbleDepth, cfg.deskBubbleBorder, cfg.deskBubbleComposerOpacity, cfg.deskBubbleComposerTint, cfg.deskBubbleMeOpacity, cfg.deskBubbleMeTint, cfg.deskBubbleAiOpacity, cfg.deskBubbleAiTint, cfg.deskBubbleSideBlur, cfg.deskBubbleSideOpacity, cfg.deskBubbleSideTint, cfg.deskBubbleNewOpacity, cfg.deskBubbleNewTint, cfg.deskAvatarEnabled, cfg.deskAvatarMe, cfg.deskAvatarAssistant, cfg.deskAvatarSize, cfg.deskAvatarRadius, cfg.silentMode])
       return null
     }
 

@@ -227,7 +227,7 @@
     }
   }
   function speak(text, onEnd, onAudio, channel) {
-    const sayOn = channel === 'proactive' ? cfg.speakProactive !== false : cfg.speakReplies !== false
+    const sayOn = cfg.silentMode !== true && (channel === 'proactive' ? cfg.speakProactive !== false : cfg.speakReplies !== false)
     if (!sayOn || muted || cfg.ttsEnabled === false) return null
     const t = stripMd(stripEm(text))
     if (!t) return null
@@ -1500,7 +1500,8 @@
       return (
         row(muted ? '取消静音' : '静音', 'mute') +
         tog('唤醒词', 'wakeWordEnabled', true) +
-        tog('念读回复', 'speakReplies', true) +
+        tog('静默执行', 'silentMode', false) +
+        (cfg.silentMode === true ? row('念读回复（静默执行中）', null, null, false, true) : tog('念读回复', 'speakReplies', true)) +
         drill('voice.mode', '对话模式')
       )
     if (kind === 'behavior')

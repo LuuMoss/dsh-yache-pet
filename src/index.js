@@ -26,9 +26,10 @@ const PKG = (() => {
 const UPDATE_URL = 'https://raw.githubusercontent.com/LuuMoss/dsh-yache-pet/main/version.json'
 
 // —— 人设——
-// 「系统人设」= DSH 全局人格文件 <DSH_HOME>/AGENT.md（DSH_HOME 未设时是 ~/.dsh），
-// 与 dsh-agent-md 插件注入进会话系统提示的那份同源（见其 lib/persona.js 的 dshHome/globalPath/composePersona）。
-// 只认这一条路径，不做多级兜底：读不到 = 没人设，模型原样说话（用户定案）。项目级人格不接——桌宠跨项目。
+// 「系统人设」= DSH 全局人格文件 <DSH_HOME>/AGENT.md（DSH_HOME 未设时是 ~/.dsh）。
+// 读、写、主会话注入全部由本插件完成（yache:persona 系统提示段，对接 DSH 官方
+// ctx.systemPrompt 通道；注入文案为插件自撰）。只认这一条路径，不做多级兜底：
+// 读不到 = 没人设，模型原样说话（用户定案）。项目级人格不接——桌宠跨项目。
 const DSH_HOME = (() => {
   const v = (process.env.DSH_HOME || '').trim()
   return v || join(homedir(), '.dsh')
@@ -70,7 +71,7 @@ function saveUserImage(slot, buf) {
   return name
 }
 
-// 原子写系统人设：先写 .tmp 再 rename，避免半截文件被会话读到（仿 dsh-agent-md 的 writeTextFile）。
+// 原子写系统人设：先写 .tmp 再 rename，避免半截文件被会话读到。
 function writeSystemPersona(text) {
   const tmp = `${SYSTEM_PERSONA_FILE}.tmp-${process.pid}`
   writeFileSync(tmp, text, 'utf8')
@@ -98,6 +99,23 @@ function readSystemPersona() {
 function resolvePersona(cfg) {
   const text = readSystemPersona()
   return { mode: 'system', source: text ? 'system' : 'none', text, file: SYSTEM_PERSONA_FILE }
+}
+
+// 主会话人设注入正文（插件自撰文案）：把 readSystemPersona 的产出包进官方
+// ctx.systemPrompt 通道的一段。连续左花括号压成单个：官方段渲染器会把段正文里的
+// {{xxx}} 当模板变量解析，未注册的名字抛错让整轮注入失败——这是官方渲染器的约束，
+// 不是人设文件的问题，所以注入前统一压掉。
+function composePersonaInject() {
+  const body = readSystemPersona()
+  if (body === '') return ''
+  const text = [
+    '【当前人设】以下为本机人设文件（' + SYSTEM_PERSONA_FILE + '）的正文，对本会话全部对话生效，请照此身份与说话方式回应：',
+    '',
+    body,
+    '',
+    '（人设只约束语气、风格与行事偏好；与安全规则、工具用法或任务事实冲突时，以安全规则与事实为准。）',
+  ].join('\n')
+  return text.replace(/\{+/g, String.fromCharCode(123))
 }
 
 // 她的名字：插件里所有「她自称」的文案统一读 cfg.petName，不再写死「助手」。
@@ -619,7 +637,7 @@ const SETTINGS_KEYS = [
   'petScale', 'windowPosition', 'alwaysOnTop',
   'wakeWordEnabled', 'wakeWord', 'wakeWordVariants', 'wakeLang', 'wakeMode', 'stopWords', 'chatIdleSec', 'wakeVadLevel',
   'micEnabled', 'sttEngine', 'vadMaxSec', 'vadSilenceSec', 'vadNovoiceSec', 'waveStyle',
-  'ttsEngine', 'ttsVoice', 'ttsEnabled',
+  'ttsEngine', 'ttsVoice', 'ttsEnabled', 'silentMode',
   'ttsCloneEnabled', 'ttsQuant', 'ttsDevice', 'ttsTemperature', 'ttsResidentSec', 'ttsSpeed', 'ttsEngineDir', 'ttsEngineSrc',
   'ttsVoiceVariant', 'ttsVoiceModelSize', 'ttsSpeaker', 'ttsInstruct',
   'speakReplies', 'speakProactive', 'bubbleEnabled', 'bubbleTyping', 'speakWave', 'replyRevealDelaySec',
@@ -641,6 +659,18 @@ const SETTINGS_KEYS = [
 // 保存即生效）：宿主给的值两种形态都出现过（启动装载=裸值、热更新=引用带 .get()），
 // 这里一条路归一成裸值；PUT 白名单存的永远是裸值，不经此函数。
 const cfgNow = (v, dflt) => (v && typeof v.get === 'function' ? v.get() : (v ?? dflt))
+
+// 静默执行总闸（m02088/m02091 定案，m02142 改走 DSH 原版通道）：用 DSH 官方
+// @deepseek-ai/dsh-system-prompt 的 ctx.systemPrompt.section()
+// ——text 是回调，DSH 每轮装配时重新求值：开＝返回规矩文本（下轮自动追加进系统提示），关＝返回空串
+// （官方语义：空文本撤回该段指令并附一句「no longer apply」通知）。零第三方依赖、零重启、不打断缓存前缀。
+let silentOn = false
+// m02394 定案缩成一行：规矩只留「不旁白＋收尾单点」，总结由主人关开关后点名另写；
+// 前端（client.js）同时把正文气泡收成细灰条，藏的是显示、不是字。
+const SILENT_TEXT = [
+  '## 静默执行模式（桌宠开关）',
+  '- 开启时：中间不旁白，每轮收尾正文只写一个「·」；总结不在每轮里写，等主人关掉开关后点名再写。',
+].join('\n')
 
 // 静态文件：协商缓存。
 // 原来是 `public, max-age=86400`（24 小时不回源），而我重转的帧**文件名跟旧帧完全同名**
@@ -1623,7 +1653,7 @@ async function ensureElectron(log) {
   return exe
 }
 
-export const inject = ['webServer', 'sessionController', 'llm', 'connection']
+export const inject = ['webServer', 'sessionController', 'llm', 'connection', 'systemPrompt']
 
 // STT 服务没挂载时的统一文案（只这一条路，别各写各的）：ctx.speechToText 不在 = 用户没开 DSH 官方「语音输入」bundle。
 const STT_OFF = 'DSH 的「语音输入」没启用：去 DSH 设置 →「实验性插件」→ 打开「语音输入」（SenseVoice 依赖和模型由它自己装，我们不再自带）'
@@ -1632,6 +1662,34 @@ export function apply(ctx, config) {
   if (config?.enabled === false) return
   // 插件能跑起来就说明没被卸载：把上一轮 dispose 留下的待清理标记抹掉（更新场景每次都走到）。
   clearPendingCleanup(config)
+
+  // 静默执行总闸：注册官方系统提示段（语义见上方 SILENT_TEXT 注释）。order 300 排在人格段(0/260)之后。
+  ctx.effect(() => {
+    try {
+      return ctx.systemPrompt?.section?.({
+        name: 'yache:silent-mode',
+        order: 300,
+        text: () => (silentOn ? SILENT_TEXT : ''),
+      })
+    } catch {
+      return undefined
+    }
+  })
+
+  // 人设注入（插件自带）：每轮现读 AGENT.md 注入全局人格，设置页保存下轮即生效、免重启；
+  // AGENT.md 空/读不到 → 回空串，官方自动撤段。order 260 排在静默段之前；用户若另装
+  // 了别的人设注入插件，人设会重复注入一遍（无害，或卸掉那个）。
+  ctx.effect(() => {
+    try {
+      return ctx.systemPrompt?.section?.({
+        name: 'yache:persona',
+        order: 260,
+        text: () => composePersonaInject(),
+      })
+    } catch {
+      return undefined
+    }
+  })
 
   // 一次性迁移：老版本的壁纸/头像把整张图存成 data URI 塞进配置（cordis.patch.yml 实测被撑到 2.2MB，
   // GET /config 每次回 2.3MB）。这里把它们落成 ~/.dsh/yache-pet/images/ 下的文件、配置只留文件名。
@@ -2439,6 +2497,8 @@ export function apply(ctx, config) {
               return res.end()
             }
             if (rest === 'config') {
+              // client 每几秒轮询这里：顺手把静默段回调的内存态跟当前开关对齐（幂等，覆盖配置漂移）
+              silentOn = cfgNow(config?.silentMode, false) === true
               // client 读不到的那半：把设置页里 client 需要的子集透出去（host 改动需重启 DSH 生效）。
               return sendJson(res, {
                 petScale: config?.petScale ?? 0.4,
@@ -2462,6 +2522,7 @@ export function apply(ctx, config) {
                 // 念读声纹开关：client 里 Mic 组件要拿这个真值决定念读时喂不喂她那一路振幅。
                 speakWave: cfgNow(config?.speakWave, true) !== false,
                 ttsEnabled: config?.ttsEnabled !== false,
+                silentMode: config?.silentMode === true,
                 ttsCloneEnabled: config?.ttsCloneEnabled !== false,
                 // 合成卡面板要拿这些真值回显（ 实测：白名单漏了 ttsQuant/ttsDevice，
                 // 面板重开时量化下拉跳回「智能」，可引擎其实一直在跑 Q8_0 —— 显示骗人）。
@@ -2680,6 +2741,8 @@ export function apply(ctx, config) {
                 }
                 const clean = {}
                 for (const k of SETTINGS_KEYS) if (k in patch) clean[k] = patch[k]
+                // 静默执行开关：翻内存态，官方 systemPrompt 段下轮装配即生效（同步快，直接做；其余字段照旧异步落盘）
+                if ('silentMode' in clean) silentOn = clean.silentMode === true
                 const editor = ctx.get('configEditor')
                 const entry = ctx.fiber?.entry
                 if (!editor || !entry) {
