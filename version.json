@@ -1,5 +1,5 @@
 {
-  "version": "0.2.4",
-  "notes": "①修复人设那块跟DSH系统内置人设表的对接：yache:persona 官方系统提示段每轮注入全局人格，设置页保存下轮即生效、免重启；②新增静默执行总闸 silentMode：念读链路全哑、念读相关开关与档位变灰、正文气泡收细灰条（🤫 点击展开）；③修复关静默开关后气泡立即恢复全文展开；④DSH 0.4.0 兼容：dsh-llm peer 区间加宽到 ^0.2.0-rc.1 || ^0.3.0-rc.1 || ^0.4.0-rc.1。音色/唤醒判词/门禁零变化，老用户升级默认行为不变。",
-  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.2.4"
+  "version": "0.2.5",
+  "notes": "①修复 DSH 0.4.0-rc.2 更新后桌面外观紫磨砂层：rc.2 在 AppFrame 与会话滚动区之间新插会话根层（an3WzG_root[data-phase]）、背景写死实色 --dsw-alias-bg-base，老打透规则只清往上第一个不透明祖先就停，真根层漏网、deskGlassTint 深靛紫隔层糊出紫磨砂；打透段补哈希无关 [data-phase] 透明规则，JS 兜底改清全部不透明祖先层，以后再插层免疫。唤醒词/转写/克隆音色/头像/设置页零变化，老用户升级默认行为不变。",
+  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.2.5"
 }

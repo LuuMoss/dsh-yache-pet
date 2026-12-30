@@ -5133,6 +5133,9 @@ window.__ModuleLoader__.load({
           // 故把它设透明→探针算出 rgba(0,0,0,0)→原生标题栏变透明露出壁纸。
           css += 'body{--dsw-specific-sidebar-fill:transparent !important;}'
           css += '[data-conversation-scroll],[data-conversation-content],[data-conversation-region]{background:transparent !important;}'
+          // rc.2 会话根层 an3WzG_root[data-phase]（AppFrame 与 scroll 之间新插）写死 bg=--dsw-alias-bg-base，
+          // body 变量打透后它仍被上层结构糊住 → 哈希无关按 data-phase 属性压掉
+          css += '[data-phase]{background:transparent !important;}'
           // AppFrame 实色层是壁纸透不出的真凶：实测对话区往上唯一不透明层＝div.mP3x-q_frame rgb(27,27,28)。
           // mP3x-q 是 DSH 构建哈希（升级会变），故再用 JS 兜底打透"对话区往上第一个不透明背景层"，双保险。
           css += '.mP3x-q_frame{background:transparent !important;}'
@@ -5209,11 +5212,11 @@ window.__ModuleLoader__.load({
         if (wall || glass) {
           const opaque = (el) => { const b = getComputedStyle(el).backgroundColor; return b && b !== 'rgba(0, 0, 0, 0)' && b !== 'transparent' }
           const clear = (el) => { el.style.setProperty('background', 'transparent', 'important'); el.style.setProperty('border-color', 'transparent', 'important') }
-          // 1. 对话区往上打透第一个不透明层
+          // 1. 对话区往上打透全部不透明层（rc.2 起 AppFrame 与会话滚动区之间可能有多层实色根层，只清第一层会漏）
           let upEl = document.querySelector('[data-conversation-scroll]')
           if (upEl) upEl = upEl.parentElement
           while (upEl && upEl !== document.body) {
-            if (opaque(upEl)) { clear(upEl); break }
+            if (opaque(upEl)) clear(upEl)
             upEl = upEl.parentElement
           }
           // 2. 侧栏容器：从侧栏内容（新会话按钮/会话行）往上爬找布局容器打透（左贴边＋高＋窄，不依赖类名哈希）

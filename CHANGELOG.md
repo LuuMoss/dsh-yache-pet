@@ -3,6 +3,11 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.2.5] — 2026-12-30 (pre-release, not yet published)
+
+### Fixed
+- **修复 DSH 0.4.0-rc.2 更新后桌面外观紫磨砂层**（`src/client.js`）：rc.2 在 AppFrame 与会话滚动区之间新插会话根层 `an3WzG_root[data-phase]`、CSS 写死 `background: var(--dsw-alias-bg-base)`；插件已把 body 变量打透成 transparent，但 JS 兜底只清「往上第一个不透明祖先」就 break → 真根层漏网，deskGlassTint 深靛紫 #08042a@50% 隔层糊出紫磨砂。两处最小改动：① 打透段补哈希无关 `[data-phase]{background:transparent !important;}`；② JS 兜底去 break、改清全部不透明祖先层——以后再插层免疫。插件零回归。
+
 ## [0.2.4] — 2026-12-27 (pre-release, not yet published)
 
 ### Fixed
