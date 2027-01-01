@@ -3,7 +3,12 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
-## [0.3.0] — 2027-01-02 (pre-release, not yet published)
+## [0.3.1] — 2027-01-02
+
+### Changed
+- **README 首页说明翻新**（readme-only，无代码改动）：引言补「念读语言跟随会话（八语）」；新增「念读语言」段——八语跟随 DSH 会话语言、「回复念读语言」闸门、克隆嗓语言匹配防串嗓。npm/GitHub 主页介绍同步翻新。
+
+## [0.3.0] — 2027-01-02
 
 ### Added
 - **回复念读语言闸门 `ttsReplyLang`**（`src/index.js`）：念读链路全走一道闸——显式选择优先，`auto` 回落界面语言（DSH 官方 locale 服务）；转述/搭话/唤醒应答/打断 prompt 的目标语言＋引擎语言标全由它定。设置页 TTS 卡、快捷面板、独立小窗语言菜单新增「回复念读语言」选择器（auto＋八语共 9 项）。

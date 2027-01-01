@@ -1,5 +1,5 @@
 {
-  "version": "0.3.0",
-  "notes": "①回复念读语言闸门 ttsReplyLang：念读链路全走一道闸（转述/搭话/唤醒应答的目标语言＋引擎语言标），显式选择优先、auto 回落界面语言；②八语 i18n（zh/en/ja/es/fr/de/ru/pt）：设置页/快捷面板/气泡/独立小窗全跟 DSH 官方 locale 走，落盘让小窗冷启动也跟随；③人设语言对齐：念读语言≠人设语言时预翻译人设并按指纹＋目标语言缓存，修中文人设墙把语言令拽翻；④WinError 206 修复：dsh_worker 按绝对路径预加载依赖 DLL，同名 DLL 劫持不再犯。老用户升级默认 auto＝跟随系统语言，行为无缝。",
-  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.3.0"
+  "version": "0.3.1",
+  "notes": "README 首页说明翻新（readme-only，无代码改动）：引言补「念读语言跟随会话（八语）」；新增「念读语言」段——八语跟随 DSH 会话语言、「回复念读语言」闸门、克隆嗓语言匹配防串嗓。npm/GitHub 主页介绍同步翻新。",
+  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.3.1"
 }
