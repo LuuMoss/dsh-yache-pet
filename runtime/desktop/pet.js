@@ -389,7 +389,7 @@
     if (cfg.bubbleEnabled === false) return
     listenShown = true
     clearTimeout(hideTimer)
-    bubble.textContent = '🎙 我在听…'
+    bubble.textContent = t('bubble.listen')
     bubble.style.color = '#8a8f98'
     bubble.classList.add('on')
     tail.classList.add('on')
@@ -531,7 +531,11 @@
     typewrite(line, line, 'proactive')
   }
   function pickLine(label) {
-    const arr = ((meta.thoughtLines || {})[label] || []).filter((s) => typeof s === 'string' && s.trim())
+    // 台词本体在 actions.json（中文源），按行号取字典键 actions.thought.<label>.<n>，缺键回落 zh 再回落原文。
+    const arr = ((meta.thoughtLines || {})[label] || [])
+      .map((s, i) => ({ s, i }))
+      .filter((o) => typeof o.s === 'string' && o.s.trim())
+      .map((o) => t('actions.thought.' + label + '.' + (o.i + 1)))
     if (!arr.length) return ''
     const fresh = arr.filter((s) => s !== lineMemo)
     const pool = fresh.length ? fresh : arr
@@ -618,6 +622,26 @@
     }
   }, 150)
 
+  // —— i18n 八语（方案 B）—— 与 client.js 同款 t() 通道（缺键回落 zh 再回落键名）。
+  // 小窗不猜浏览器语言：跟 host 的 /config.lang 走（网页 client 启动时 POST /locale 推来的最后值）。
+  const I18N_LANGS = ['zh', 'en', 'ja', 'es', 'fr', 'de', 'ru', 'pt']
+  const I18N = { zh: {} }
+  let LANG = 'zh'
+  function t(key, vars) {
+    const s = (I18N[LANG] && I18N[LANG][key]) ?? I18N.zh[key] ?? key
+    return vars ? String(s).replace(/\{(\w+)\}/g, (m2, k) => (k in vars ? String(vars[k]) : m2)) : String(s)
+  }
+  async function loadI18n(lang) {
+    const l = I18N_LANGS.includes(lang) ? lang : 'zh'
+    try {
+      const r = await fetch(`${BASE}/i18n?lang=${l}`, { cache: 'no-store' })
+      if (r.ok) I18N[l] = await r.json()
+      const rz = await fetch(`${BASE}/i18n?lang=zh`, { cache: 'no-store' })
+      if (rz.ok) I18N.zh = await rz.json()
+      LANG = l
+    } catch {}
+  }
+
   async function boot() {
     const [a, c] = await Promise.all([
       fetch(`${BASE}/actions`, { cache: 'no-store' })
@@ -629,6 +653,7 @@
     ])
     meta = a || {}
     cfg = c || {}
+    await loadI18n(cfg.lang)
     syncBubbleBox()
     await load('idle')
     // 断线自退：连续 4 轮（约 20 秒）抓不到 DSH——不管是宿主退了还是重启换了端口——
@@ -645,6 +670,9 @@
       deadRounds = 0
       cfg = c2
       syncBubbleBox()
+      // 语言热切换：网页 client 切语言会 POST /locale 推给 host，小窗 5 秒巡检见 cfg.lang 变了就重拉字典
+      // （菜单/气泡标签惰性求值，下次打开就是新语言）。boot 早于首次 POST 的冷启动竞态也靠这条兜住。
+      if (c2.lang !== LANG) void loadI18n(c2.lang)
       // 大小也走这条巡检：设置页改了 petScale（本窗口收不到推送），5 秒内让主进程按新比例原地重建窗口
       const ns = Number(c2.petScale)
       if (Number.isFinite(ns) && ns >= 0.15 && ns <= 1.5 && Math.abs(ns - SCALE) > 1e-3 && window.yacheWin && window.yacheWin.scale) window.yacheWin.scale(ns)
@@ -655,7 +683,7 @@
     })
     schedule()
     pollStatus()
-    say('我搬出来啦～现在整块屏幕都是我的地盘。')
+    say(t('bubble.moved-out'))
   }
 
   // —— 工作状态 → 动作 + 事件队列（回复正文 / 主动搭话）——
@@ -941,7 +969,11 @@
     lastTouch = now
     const spec = ((meta.click || {})[zone]) || {}
     const clips = (spec.clips || []).filter((s) => typeof s === 'string')
-    const lines = (spec.lines || []).filter((s) => typeof s === 'string' && s.trim())
+    // 同 pickLine：点击分区台词按行号取 actions.click.<zone>.<n> 键。
+    const lines = (spec.lines || [])
+      .map((s, i) => ({ s, i }))
+      .filter((o) => typeof o.s === 'string' && o.s.trim())
+      .map((o) => t('actions.click.' + zone + '.' + (o.i + 1)))
     const label = clips.length ? clips[Math.floor(Math.random() * clips.length)] : ''
     const go = label ? play(label) : Promise.resolve(false)
     void go.then((ok) => {
@@ -1139,8 +1171,8 @@
       // 所以答完「我在呢」之后没人接着录，用户紧接着说的话被当新音频送去匹配唤醒词、直接丢掉）。
       // 交接的段走 ?wake=1 交服务端剥称呼直发；wakeMode='chat' 则之后自动续听，停止词才收麦。
       if (d.hit && !d.command && !d.sent) {
-        const name = String(cfg.personaUserName || '').trim() || '主人'
-        const ack = '嗯，亲爱的' + name + '我在呢，您说'
+        const name = String(cfg.personaUserName || '').trim() || t('common.fallback-username')
+        const ack = t('bubble.wake-ack', { name })
         w.followUntil = Date.now() + (chatOn() ? chatIdleMs() : secMs(cfg.vadMaxSec, 60))
         w.wakeSeg = true
         w.chatEmpty = 0
@@ -1176,7 +1208,7 @@
       console.log('[续话耳] /transcribe' + q + ' → ' + JSON.stringify(d))
       // 转写报错（撞官方 4MB、网络抖、模型忙）只提示，**不收麦**——连续模式下整轮对话不该被一次失败掐断
       if (!r.ok) {
-        setBubble('转写失败：' + (d.error || 'HTTP ' + r.status))
+        setBubble(t('bubble.transcribe-failed', { error: d.error || 'HTTP ' + r.status }))
         if (chat) {
           w.chatEmpty = 0
           keep = true
@@ -1184,7 +1216,7 @@
       } else if (chat && wakeSeg) {
         // 唤醒交接段：剥词发送与服务端应答都在 host 做，这边只管续听。
         // 发送失败只提示，**不收麦**
-        if (d.followError) setBubble('转写好了但没发进会话：' + d.followError)
+        if (d.followError) setBubble(t('bubble.follow-send-failed', { error: d.followError }))
         w.chatEmpty = 0
         keep = true
       } else if (!d.text) {
@@ -1197,7 +1229,7 @@
           keep = true // 环境噪音切出空段：静默重开继续听
         }
       } else if (chat && matchStopWord(d.text, cfg.stopWords)) {
-        setBubble('对话结束 ✓')
+        setBubble(t('bubble.wake-stop-end'))
         w.followUntil = 0 // 停止词：不发不续，麦克风就此关上
       } else if (chat) {
         w.chatEmpty = 0
@@ -1216,10 +1248,10 @@
           } catch (e) {
             f = { followError: String(e?.message || e) }
           }
-          if (f.followError) setBubble('转写好了但没发进会话：' + f.followError)
+          if (f.followError) setBubble(t('bubble.follow-send-failed', { error: f.followError }))
           else {
             keep = true
-            setBubble('已发送 ✓')
+            setBubble(t('bubble.follow-sent'))
           }
           // 没发进会话也只提示不收麦
           if (f.followError) {
@@ -1227,11 +1259,11 @@
             keep = true
           }
         }
-      } else if (d.followError) setBubble('转写好了但没发进会话：' + d.followError)
-      else setBubble('已发送 ✓')
+      } else if (d.followError) setBubble(t('bubble.follow-send-failed', { error: d.followError }))
+      else setBubble(t('bubble.follow-sent'))
     } catch (e) {
       console.warn('[续话耳] 送检失败：' + (e?.message || e))
-      setBubble('转写出错：' + (e?.message || e))
+      setBubble(t('bubble.transcribe-error', { error: e?.message || e }))
       if (chat) {
         w.chatEmpty = 0
         keep = true
@@ -1428,11 +1460,12 @@
   // 所有开关/选档都走 PUT /settings 单字段（与设置页同路），本地先改一笔 ✓ 立刻翻；
   // 非 volatile 字段 host 落盘会重启插件，小窗跟着 GET /config 5 秒一轮对齐。
   const sub = document.getElementById('sub')
-  const SIZES = [
-    ['极小', 0.25],
-    ['小', 0.4],
-    ['中', 0.6],
-    ['大', 0.9],
+  // 惰性求值（SIZES/MODES 同理）：字典异步拉取，模块期 t() 会冻结成裸键串。
+  const SIZES = () => [
+    [t('menu.size.xs'), 0.25],
+    [t('menu.size.sm'), 0.4],
+    [t('menu.size.md'), 0.6],
+    [t('menu.size.lg'), 0.9],
   ]
   let muted = false
   let menuXY = { x: 0, y: 0 }
@@ -1442,9 +1475,9 @@
   let menuBorrow = 0
   // 对话模式两档互斥：once=说完即关 / chat=停止词才关。
   // 只有 settings.js 那一个 wakeMode 字段，选了一档另一档自然灭，不存在同时开。
-  const MODES = [
-    ['once', '说完即关'],
-    ['chat', '停止词才关'],
+  const MODES = () => [
+    ['once', t('menu.mode.once')],
+    ['chat', t('menu.mode.chat')],
   ]
   // 行首打 ✓（当前档/已开的开关），与网页版 Menu 一个语义
   const row = (label, act, id, checked, dis) =>
@@ -1477,74 +1510,93 @@
   }
   function buildMenu() {
     menu.innerHTML =
-      mod('pet', '🎨 桌宠设置') +
-      mod('voice', '🎤 语音') +
-      mod('behavior', '🎈 行为') +
-      mod('more', '🔧 扩展功能') +
+      mod('pet', t('menu.root.pet')) +
+      mod('voice', t('menu.root.voice')) +
+      mod('behavior', t('menu.root.behavior')) +
+      mod('more', t('menu.root.more')) +
       HR +
-      row('⚙️ 设置…', 'settings') +
+      row(t('menu.root.settings'), 'settings') +
       HR +
-      row('🚪 退出桌宠', 'quit')
+      row(t('menu.root.quit'), 'quit')
   }
   // 二级=模块开关清单；带 '.' 的 kind=三级选项组（替换二级面板，顶行返回）
   function subBody(kind) {
-    const back = row('← 返回', 'sub', String(kind).split('.')[0])
+    const back = row(t('menu.back'), 'sub', String(kind).split('.')[0])
     if (kind === 'pet')
       return (
-        drill('pet.size', '大小') +
-        drill('pet.activity', '干活时系统提示') +
-        tog('显示气泡', 'bubbleEnabled', true) +
-        tog('独立桌面窗口', 'desktopWindowEnabled', false)
+        drill('pet.size', t('menu.sub.size')) +
+        drill('pet.activity', t('menu.sub.activity')) +
+        tog(t('menu.sub.bubble'), 'bubbleEnabled', true) +
+        tog(t('menu.sub.window'), 'desktopWindowEnabled', false)
       )
     if (kind === 'voice')
       return (
-        row(muted ? '取消静音' : '静音', 'mute') +
-        tog('唤醒词', 'wakeWordEnabled', true) +
-        tog('静默执行', 'silentMode', false) +
-        (cfg.silentMode === true ? row('念读回复（静默执行中）', null, null, false, true) : tog('念读回复', 'speakReplies', true)) +
-        drill('voice.mode', '对话模式')
+        row(muted ? t('menu.sub.unmute') : t('menu.sub.mute'), 'mute') +
+        tog(t('menu.sub.wake'), 'wakeWordEnabled', true) +
+        tog(t('menu.sub.silent'), 'silentMode', false) +
+        (cfg.silentMode === true ? row(t('menu.sub.speak-disabled'), null, null, false, true) : tog(t('menu.sub.speak'), 'speakReplies', true)) +
+        drill('voice.lang', t('menu.sub.lang')) +
+        drill('voice.mode', t('menu.sub.mode'))
       )
     if (kind === 'behavior')
       return (
-        tog('行为引擎', 'behaviorEngineEnabled', true) +
-        drill('behavior.level', '待机活跃度') +
-        tog('主动搭话', 'speakProactive', true) +
-        tog('碎碎念', 'llmLinesEnabled', true) +
-        ((meta.menu || []).length ? drill('behavior.act', '做个动作') : '')
+        tog(t('menu.sub.behavior'), 'behaviorEngineEnabled', true) +
+        drill('behavior.level', t('menu.sub.level')) +
+        tog(t('menu.sub.proactive'), 'speakProactive', true) +
+        tog(t('menu.sub.llm'), 'llmLinesEnabled', true) +
+        ((meta.menu || []).length ? drill('behavior.act', t('menu.sub.act')) : '')
       )
     if (kind === 'more') {
       // 余额类认 DeepSeek 钥匙（与网页版同判据，m00720）：从没配过 → 灰行不能点。
       const noKey = cfg.hasDeepseekKey === false
       return (
-        tog('天气播报', 'weatherEnabled', true) +
-        (noKey ? row('余额播报（没配 API 钥匙）', null, null, false, true) : tog('余额播报', 'balanceEnabled', false)) +
-        (noKey ? row('💰 查一次余额（没配 API 钥匙）', null, null, false, true) : row('💰 查一次余额', 'balance')) +
-        tog('含子代理会话', 'includeSubagents', false)
+        tog(t('menu.sub.weather'), 'weatherEnabled', true) +
+        (noKey ? row(t('menu.sub.balance-nokey'), null, null, false, true) : tog(t('menu.sub.balance'), 'balanceEnabled', false)) +
+        (noKey ? row(t('menu.sub.balance-check-nokey'), null, null, false, true) : row(t('menu.sub.balance-check'), 'balance')) +
+        tog(t('menu.sub.subagents'), 'includeSubagents', false)
       )
     }
     if (kind === 'pet.size') {
       const cur = Number(cfg.petScale) || 0.4
-      return back + SIZES.map(([label, s]) => row(label, 'scale', String(s), cur === s)).join('')
+      return back + SIZES().map(([label, s]) => row(label, 'scale', String(s), cur === s)).join('')
     }
     if (kind === 'pet.activity')
       return (
         back +
-        row('人设短句 + 省略号', 'opt', 'activityStyle|persona', String(cfg.activityStyle || 'persona') !== 'plain') +
-        row('官方同款（带详情）', 'opt', 'activityStyle|plain', String(cfg.activityStyle || '') === 'plain')
+        row(t('menu.opt.persona'), 'opt', 'activityStyle|persona', String(cfg.activityStyle || 'persona') !== 'plain') +
+        row(t('menu.opt.plain'), 'opt', 'activityStyle|plain', String(cfg.activityStyle || '') === 'plain')
       )
     if (kind === 'voice.mode')
       return (
         back +
-        MODES.map(([k, label]) => row(label, 'opt', 'wakeMode|' + k, String(cfg.wakeMode || 'once') === k)).join('')
+        MODES().map(([k, label]) => row(label, 'opt', 'wakeMode|' + k, String(cfg.wakeMode || 'once') === k)).join('')
+      )
+    // 回复念读语言（m03543）：与网页 TTS 卡同一配置键；语言名用原生写法不译，pick 的 key|value 通用解析直接复用。
+    if (kind === 'voice.lang')
+      return (
+        back +
+        [
+          ['auto', t('menu.lang.auto')],
+          ['zh', '中文'],
+          ['en', 'English'],
+          ['ja', '日本語'],
+          ['es', 'Español'],
+          ['fr', 'Français'],
+          ['de', 'Deutsch'],
+          ['ru', 'Русский'],
+          ['pt', 'Português'],
+        ]
+          .map(([k, label]) => row(label, 'opt', 'ttsReplyLang|' + k, String(cfg.ttsReplyLang || 'auto') === k))
+          .join('')
       )
     if (kind === 'behavior.level')
       return (
         back +
         [
-          ['calm', '安静（45-90s）'],
-          ['normal', '标准（25-45s）'],
-          ['lively', '活泼（12-22s）'],
-          ['off', '关闭（只呼吸）'],
+          ['calm', t('menu.level.calm')],
+          ['normal', t('menu.level.normal')],
+          ['lively', t('menu.level.lively')],
+          ['off', t('menu.level.off')],
         ]
           .map(([k, label]) => row(label, 'opt', 'activityLevel|' + k, String(cfg.activityLevel || 'normal') === k))
           .join('')

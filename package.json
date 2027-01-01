@@ -1,8 +1,8 @@
 {
   "name": "dsh-yache-pet",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "private": false,
-  "description": "Desktop voice-chain companion for DeepSeek Harness: wake word + SenseVoice STT + Qwen3-TTS voice cloning, driven by the live DSH session, with an autonomous behavior engine and a reusable BigFish art/action layer.",
+  "description": "Desktop voice-chain companion for DeepSeek Harness: wake word + SenseVoice STT + Qwen3-TTS voice cloning, driven by the live DSH session, with multilingual pet read-aloud adapted to the session language, with an autonomous behavior engine and a reusable BigFish art/action layer.",
   "author": "LuuMoss",
   "repository": {
     "type": "git",
@@ -25,6 +25,7 @@
     "engine/",
     "vendor/",
     "assets/",
+    "i18n/",
     "prompts/",
     "docs/",
     "locale/*.json",

@@ -1,5 +1,5 @@
 {
-  "version": "0.2.5",
-  "notes": "①修复 DSH 0.4.0-rc.2 更新后桌面外观紫磨砂层：rc.2 在 AppFrame 与会话滚动区之间新插会话根层（an3WzG_root[data-phase]）、背景写死实色 --dsw-alias-bg-base，老打透规则只清往上第一个不透明祖先就停，真根层漏网、deskGlassTint 深靛紫隔层糊出紫磨砂；打透段补哈希无关 [data-phase] 透明规则，JS 兜底改清全部不透明祖先层，以后再插层免疫。唤醒词/转写/克隆音色/头像/设置页零变化，老用户升级默认行为不变。",
-  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.2.5"
+  "version": "0.3.0",
+  "notes": "①回复念读语言闸门 ttsReplyLang：念读链路全走一道闸（转述/搭话/唤醒应答的目标语言＋引擎语言标），显式选择优先、auto 回落界面语言；②八语 i18n（zh/en/ja/es/fr/de/ru/pt）：设置页/快捷面板/气泡/独立小窗全跟 DSH 官方 locale 走，落盘让小窗冷启动也跟随；③人设语言对齐：念读语言≠人设语言时预翻译人设并按指纹＋目标语言缓存，修中文人设墙把语言令拽翻；④WinError 206 修复：dsh_worker 按绝对路径预加载依赖 DLL，同名 DLL 劫持不再犯。老用户升级默认 auto＝跟随系统语言，行为无缝。",
+  "url": "https://github.com/LuuMoss/dsh-yache-pet/releases/tag/v0.3.0"
 }

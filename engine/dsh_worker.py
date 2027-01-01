@@ -44,6 +44,12 @@ IDLE_TIMEOUT = float(os.environ.get("QWEN3_TTS_IDLE_TIMEOUT", "300"))
 # 治「每句重载模型」：聊天连发时 DSH 不再每念一句都重载+跟 strata 抢显存（主人 m03167/m03168）。
 SESSION_TIMEOUT = float(os.environ.get("QWEN3_TTS_SESSION_TIMEOUT", "15"))
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+# uiLang → 引擎语言标（GGUF codec_language_id 的键，引擎查表不区分大小写）。
+# m03310：日文汉字假名全算 CJK，旧检测把日文标成 Chinese 用中文嗓念；host 捎来 lang 就照用，
+# 没捎回落文字检测——假名→日语、CJK→中文、其余→英语。
+_LANG_TAG = {"zh": "Chinese", "en": "English", "ja": "Japanese", "es": "Spanish",
+             "fr": "French", "de": "German", "ru": "Russian", "pt": "Portuguese"}
 
 
 def _log(msg):
@@ -86,6 +92,36 @@ def _bootstrap_path():
     for p in (_site_packages(), os.environ.get("QWEN3_TTS_VENDOR", "").strip()):
         if p and os.path.isdir(p) and p not in sys.path:
             sys.path.insert(0, p)
+
+
+# 2026-12-31 18:42 事故（yache-cuda WinError 206）：常驻进程每轮载模型都 add_dll_directory 一次，
+# CPython 从不摘除，OS DLL 目录列表溢出后 AddDllDirectory 抛 206；而 "yache-cuda" 路径自带
+# "cuda" 字样被 _GPU_FAIL_MARKERS 误判 GPU 失败 → 钉 CPU → CPU 重载同炸 → 上抛 502。
+# 修复：①绝对路径预载整条依赖链（一次），DLL 按名已加载、loader 直接复用，不再依赖目录列表；
+# ②add_dll_directory 每目录只加一次；③_is_gpu_failure 排除 206。
+_DLL_DIRS_ADDED = set()
+_DLLS_PRELOADED = False
+_DLL_PRELOAD = ("ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-cuda.dll",
+                "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll", "qwen.dll")
+
+
+def _preload_dlls(dd):
+    """绝对路径 + LOAD_WITH_ALTERED_SEARCH_PATH 预载依赖链，整个进程只做一次。"""
+    global _DLLS_PRELOADED
+    if _DLLS_PRELOADED:
+        return
+    import ctypes
+    n = 0
+    for name in _DLL_PRELOAD:
+        p = os.path.join(dd, name)
+        if os.path.isfile(p):
+            try:
+                ctypes.WinDLL(p, mode=0x00000008)  # LOAD_WITH_ALTERED_SEARCH_PATH
+                n += 1
+            except OSError:
+                pass
+    _DLLS_PRELOADED = True
+    _log("dll preload %d/%d from %s" % (n, len(_DLL_PRELOAD), dd))
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +541,10 @@ _ZH_STRIP_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _ZH_STRIP_PATH = re.compile(
     r"[^\s\uff0c\u3002\uff1b\uff1a\u3001\uff01\uff1f\u2026\uff08\uff09\u300a\u300b\"'\u201c\u201d\u2018\u2019]*[\\/][^\s\uff0c\u3002\uff1b\uff1a\u3001\uff01\uff1f\u2026\uff08\uff09\u300a\u300b\"'\u201c\u201d\u2018\u2019]*")
 _ZH_STRIP_FILE = re.compile(r"[A-Za-z][A-Za-z0-9_\-]*\.[A-Za-z][A-Za-z0-9_\-]*")
+# 2027-01-01 补 12-23「命令原文剥掉」的欠账：--flag 不带斜杠不带点，上面三条全漏
+# （01-01 16:07 实锤：--spec 2 等参数整串进嗓串音）。值只吃 = 后串或空格后的 ASCII 串。
+_ZH_STRIP_FLAG = re.compile(
+    r"--[A-Za-z][A-Za-z0-9_-]*(?:=[^\s\uff0c\u3002\uff1b\uff1a\u3001\uff01\uff1f\u2026]+| (?=[A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9_./-]*)?")
 _ZH_EMPTY_BRACKETS = re.compile(
     r"[\uff08(\[\{\u3010\u300a][\s\uff0c\u3001\u00b7\u2026\-]*[\)\uff09\]\}\u3011\u300b]")
 _ZH_DUP_PUNCT = re.compile(
@@ -515,7 +555,9 @@ def strip_english(text):
     out = _ZH_STRIP_URL.sub(" ", text or "")
     out = _ZH_STRIP_PATH.sub(" ", out)
     out = _ZH_STRIP_FILE.sub(" ", out)
+    out = _ZH_STRIP_FLAG.sub(" ", out)
     # 放宽版（yache 12-23）：英文单词不再剥、照念；只剥网址/路径/文件名。
+    # 2027-01-01 起还剥命令行参数（_ZH_STRIP_FLAG）。
     out = _ZH_EMPTY_BRACKETS.sub("", out)
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = _ZH_DUP_PUNCT.sub(r"\1", out)
@@ -750,11 +792,14 @@ def get_model(spec):
             t = time.time()
             _bootstrap_path()
             dd = _dll_dir()
-            if os.path.isdir(dd) and hasattr(os, "add_dll_directory"):
-                try:
-                    os.add_dll_directory(dd)
-                except OSError:
-                    pass
+            if os.path.isdir(dd):
+                _preload_dlls(dd)
+                if hasattr(os, "add_dll_directory") and dd not in _DLL_DIRS_ADDED:
+                    try:
+                        os.add_dll_directory(dd)
+                        _DLL_DIRS_ADDED.add(dd)
+                    except OSError:
+                        pass
             from faster_qwen3_tts import FasterQwen3TTS
             if backend == "cpu":
                 os.environ["GGML_BACKEND"] = "CPU"
@@ -833,10 +878,16 @@ def trim_leading_silence(audio, sr):
     return audio
 
 
-def gen_sentence(spec, sent):
+def gen_sentence(spec, sent, lang_hint=""):
     import numpy as np  # noqa: F401  (engine path warm; keep parity)
     temp = float(spec.get("temperature") or TEMPERATURE)
-    lang = "Chinese" if _CJK_RE.search(sent) else "English"  # 语言标随句子文字走（11-20 国际化实锤）
+    # 语言标随 host 捎来的 uiLang 走；没捎才按句子文字检测
+    lang = _LANG_TAG.get(str(lang_hint or "").strip().lower())
+    if not lang:
+        if _KANA_RE.search(sent):
+            lang = "Japanese"
+        else:
+            lang = "Chinese" if _CJK_RE.search(sent) else "English"  # 语言标随句子文字走（11-20 国际化实锤）
     # DSH 实测教训（11-28 CPU 档）：EOS 漏发时固定 480 token 会一路循环到顶（22 字句吐 38.4s 废话）。
     # 按句子长度给生成封顶：est*2.2 秒的帧数，最少 48 帧最多 480——EOS 正常时提前停，漏发时截断废话。
     cap_tokens = int(min(480, max(48, est_speech_seconds(sent) * 12.5 * 2.2)))
@@ -878,11 +929,15 @@ def _is_gpu_failure(exc):
     """True only for GPU resource/availability errors (see _GPU_FAIL_MARKERS)."""
     if isinstance(exc, MemoryError):
         return True
+    # WinError 206（文件名/扩展名太长）是 DLL 目录列表溢出的路径类错误，不是 GPU 失败——
+    # 哪怕报错路径里恰好带着 "cuda" 字样（yache-cuda），12-31 事故实锤。
+    if isinstance(exc, OSError) and getattr(exc, "winerror", None) == 206:
+        return False
     msg = str(exc).lower()
     return any(m in msg for m in _GPU_FAIL_MARKERS)
 
 
-def gen_with_fallback(spec, sent):
+def gen_with_fallback(spec, sent, lang_hint=""):
     """GPU 生成失败 → 本进程落 CPU 阶梯（不来回抖）；数据错直接抛。
 
     2026-12-12（主人批准修复三，与 Hermes worker 逐字对齐）：转 CPU
@@ -892,7 +947,7 @@ def gen_with_fallback(spec, sent):
     global _CPU_STICKY
     for attempt in (1, 2):
         try:
-            return gen_sentence(spec, sent)
+            return gen_sentence(spec, sent, lang_hint)
         except ValueError:
             raise
         except Exception as exc:
@@ -901,8 +956,15 @@ def gen_with_fallback(spec, sent):
                 _CPU_STICKY = True
                 with _model_lock:
                     _release_locked()
-                _log("GPU 生成失败(%s)，本进程转 CPU 重试" % exc)
+                import traceback
+                _log("GPU 生成失败(%s)，本进程转 CPU 重试\n%s环境: cwd=%s PATHlen=%d DLL=%s"
+                     % (exc, traceback.format_exc(), os.getcwd(),
+                        len(os.environ.get("PATH", "")), _dll_dir()))
                 continue
+            import traceback
+            _log("gen 失败上抛(%s)\n%s环境: cwd=%s PATHlen=%d DLL=%s"
+                 % (exc, traceback.format_exc(), os.getcwd(),
+                    len(os.environ.get("PATH", "")), _dll_dir()))
             raise
 
 
@@ -911,16 +973,16 @@ def est_speech_seconds(sent):
     return max(1.5, han * 0.30 + (len(sent) - han) * 0.07)
 
 
-def gen_guarded(spec, sent):
+def gen_guarded(spec, sent, lang_hint=""):
     """复读守门：超预算 2 倍+1.5s 判循环，重抽一次取较短者（正常念读永远碰不到，零误杀）。
     两次都超（EOS 漏发被封顶截断）时裁到预算内——留废话尾巴不如干脆剪掉。"""
     import numpy as np
-    audio, sr = gen_with_fallback(spec, sent)
+    audio, sr = gen_with_fallback(spec, sent, lang_hint)
     dur = np.asarray(audio).size / max(sr, 1)
     cap = est_speech_seconds(sent) * 2.0 + 1.5
     if dur > cap:
         _log("loop-guard: %.1fs 超预算 cap %.1fs，重抽: %r" % (dur, cap, sent[:50]))
-        a2, sr2 = gen_with_fallback(spec, sent)
+        a2, sr2 = gen_with_fallback(spec, sent, lang_hint)
         if np.asarray(a2).size / max(sr2, 1) < dur:
             audio, sr = a2, sr2
         dur = np.asarray(audio).size / max(sr, 1)
@@ -931,13 +993,13 @@ def gen_guarded(spec, sent):
     return audio, sr
 
 
-def gen_safe(spec, sent):
+def gen_safe(spec, sent, lang_hint=""):
     """正式合成：复读守门 + 质量闸门重抽一次 + 掐头静音。server/preview 都走这一个口。"""
-    audio, sr = gen_guarded(spec, sent)
+    audio, sr = gen_guarded(spec, sent, lang_hint)
     audio = trim_leading_silence(audio, sr)
     if not quality_ok(audio, sr):
         _log("质量闸门没过，重抽一次: %r" % sent[:50])
-        audio, sr = gen_guarded(spec, sent)
+        audio, sr = gen_guarded(spec, sent, lang_hint)
         audio = trim_leading_silence(audio, sr)
     return audio, sr
 
@@ -1002,6 +1064,7 @@ def server_loop():
                 continue
             text = normalize_all(req.get("text", ""))
             req_id = req.get("id", 0)
+            lang_hint = str(req.get("lang") or "")
             # 主人 m02795 定案：念「主动搭话」这种一句话的场景带 release=1，本请求结束当场退显存，
             # 不等 SESSION_TIMEOUT 常驻（300 秒常驻是正常回话用的，别混）。
             release_now = bool(req.get("release"))
@@ -1018,7 +1081,7 @@ def server_loop():
             sentences = split_sentences(text) or [text]
             for si, sent in enumerate(sentences):
                 try:
-                    audio, sr = gen_safe(spec, sent)
+                    audio, sr = gen_safe(spec, sent, lang_hint)
                     if librosa is not None and len(audio) > sr * 0.1:
                         audio = librosa.effects.time_stretch(audio, rate=0.95)
                     pcm16 = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
@@ -1062,12 +1125,14 @@ def preview_loop():
         print(json.dumps({"ok": False, "error": "stdin 空：没收到 {\"text\"} 请求行"}), flush=True)
         return
     try:
-        text = normalize_all((json.loads(raw).get("text") or "").strip())
+        req = json.loads(raw) or {}
+        text = normalize_all((req.get("text") or "").strip())
+        lang_hint = str(req.get("lang") or "")
         if not text:
             raise ValueError("empty text")
         spec = load_spec()
         t0 = time.time()
-        audio, sr = gen_safe(spec, text)
+        audio, sr = gen_safe(spec, text, lang_hint)
         import numpy as np
         a = np.asarray(audio, dtype=np.float32)
         peak = float(np.max(np.abs(a))) if a.size else 0.0

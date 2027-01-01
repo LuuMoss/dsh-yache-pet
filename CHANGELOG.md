@@ -3,6 +3,28 @@
 All notable changes to **dsh-yache-pet** are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow SemVer.
 
+## [0.3.0] — 2027-01-02 (pre-release, not yet published)
+
+### Added
+- **回复念读语言闸门 `ttsReplyLang`**（`src/index.js`）：念读链路全走一道闸——显式选择优先，`auto` 回落界面语言（DSH 官方 locale 服务）；转述/搭话/唤醒应答/打断 prompt 的目标语言＋引擎语言标全由它定。设置页 TTS 卡、快捷面板、独立小窗语言菜单新增「回复念读语言」选择器（auto＋八语共 9 项）。
+- **八语 i18n**（`i18n/*.json` ×8、`src/index.js`、`src/client.js`、`runtime/desktop/pet.js`）：新增 `i18n/` 字典目录（扁平 key→字符串）＋ host `GET /i18n?lang=` ＋ client/小窗 `t()` 通道；语言源＝DSH 官方 locale 服务（`ctx.get('locale')`，服务缺失回落 `navigator.language`）；启动时 POST `/locale` 推给 host 落盘 `locale-lang.txt`，小窗冷启动跟着走；设置页/快捷面板/气泡/小窗菜单全部 UI 文案 keyed，缺键回落 zh 再回落键名本身。
+- **人设语言对齐**（`src/index.js`）：转述/搭话前拿「回复念读语言」跟人设文本语言比对——不同就把人设预翻译成念读语言、按「正文指纹＋目标语言」缓存（`persona-lang-cache.json`，120s 超时，启发式先挡再问模型）；修「闸门见了 en、prompt 下了英文令、862 字英文答复照样被中文人设正文拽回中文」。只救念读注入的两处，官方注入段不碰。
+- **LLM 语言规则 `LANG_RULES`**（`src/index.js`）：general＝「回复语言跟随主人当前输入的语言」、paraphrase＝「转述输出语言必须跟随被转述原文的语言」，八语文案按闸门语言注入；`LANG_NAMES` 显式点名目标语言，防混合语言原文被中文语境锚定。
+- **念读行首标签本地化 `PARA_LABELS`**（`src/index.js`）：💡 建议/⚠️ 风险 等按闸门八语本地化（zh/ja 全角冒号、其余半角）；只有标签是进输出的 token，规矩文本本身保持中文——模型读规矩、按目标语言吐标签。
+- **独立小窗语言菜单**（`runtime/desktop/pet.js`）：语音菜单新增 `voice.lang` 菜单（与设置页同款 9 项），`/config.lang` 跟 host 落盘语言；小窗 5 秒轮询热切 UI 文案。
+- **SenseVoice 语言标 `lang_hint`**（`engine/dsh_worker.py`）：host 传语言、worker 优先采（假名→ja、CJK→zh、其余 en）；`<|ja|>` 等 token 真实（模型 lang_tokens 验证）。
+- **WinError 206 DLL 预加载**（`engine/dsh_worker.py`）：`ctypes.CDLL` 时按绝对路径预加载同目录全部依赖 DLL（`LOAD_WITH_ALTERED_SEARCH_PATH`）——Windows 按「函数所在目录→System32→PATH」搜 DLL，别处同名 DLL（如引擎目录里的旧 `ggml.dll`）会劫持出 206；`_is_gpu_failure` 排除 206（CPU 侧 DLL 搜索顺序问题，不假升 GPU 分支）。
+
+### Fixed
+- **转述语言锚定**（`src/index.js`）：「跟随原文语言」这种相对规则在原文混合语言时会被中文人设墙锚定——非 zh 分支直接点名目标语言。
+- **人设语言拽翻**（`src/index.js`）：念读语言钉死 en/ja、prompt 下了语言令，中文人设正文把输出拽回去——人设语言对齐预翻译兜住。
+- **win32 DLL 搜索顺序**（`engine/dsh_worker.py`）：`faster_qwen3_tts` 自带 `SDL3.dll`/`ggml.dll` 被别处同名 DLL 劫持 WinError 206——预加载修。
+
+### Changed
+- **搭话台词规矩八语统一**（`src/index.js`）：旧「不许出现英文单词」统一为「只用『{目标语言}』说：代码串、公式、网址、路径、命令名、英文文件名、反引号一律不进台词——克隆嗓一遇就串嗓；正常的词和简短的英文口头短句（OK、sure 这种）可以保留」。
+- **设置页 schema 描述双语**（`src/settings.js`）：每行 description 追加英译（`中文 / English`）；`wakeLang` 描述改「自动判中英日」。
+- **README / docs/DETAIL / package.json description**：新增「念读与转写语言」说明＋克隆嗓语言 bullet——念读用什么语言就用什么语言的克隆嗓最自然，不然不能保证念读声不串嗓。
+
 ## [0.2.5] — 2026-12-30 (pre-release, not yet published)
 
 ### Fixed

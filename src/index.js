@@ -7,6 +7,7 @@ import { dirname, join, resolve, sep } from 'node:path'
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, appendFileSync, renameSync, statSync, rmSync, copyFileSync, unlinkSync, statfsSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
+import { createHash } from 'node:crypto'
 import { createUserMessage, BlockAssembler } from '@deepseek-ai/dsh-llm'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -46,6 +47,199 @@ const PERSONA_BACKUP_FILE = SYSTEM_PERSONA_FILE + '.bak'
 const IMG_DIR = join(DSH_HOME, 'yache-pet', 'images')
 const IMG_SLOTS = ['wallpaper', 'avatar-me', 'avatar-assistant']
 const IMG_EXT_MIME = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' }
+
+// —— i18n 八语字典（主人 m01747 定案方案 B）——
+// 字典在 <插件根>/i18n/<lang>.json（扁平 key→字符串），client/小窗经 GET /i18n 取。
+// locale/*.json 是市场 meta（title/description），不参与消息目录。uiLang = client
+// 最近一次 POST /locale 推来的语言，落盘让小窗冷启动也取得到；没人推过缺省 zh。
+const I18N_DIR = join(HERE, '..', 'i18n')
+const I18N_LANGS = ['zh', 'en', 'ja', 'es', 'fr', 'de', 'ru', 'pt']
+const LOCALE_FILE = join(DSH_HOME, 'yache-pet', 'locale-lang.txt')
+let uiLang = (() => {
+  try {
+    const s = readFileSync(LOCALE_FILE, 'utf8').trim()
+    return I18N_LANGS.includes(s) ? s : 'zh'
+  } catch {
+    return 'zh'
+  }
+})()
+// host 侧 t()：host 自己产的字符串（预览文本/引擎错误/setup 日志行等）在产出处按 uiLang 译。
+// 字典按语言懒加载缓存——部署后文件不变，无需失效。
+const I18N_DICTS = new Map()
+function i18nDict(lang) {
+  if (!I18N_DICTS.has(lang)) {
+    let d = {}
+    try {
+      d = JSON.parse(readFileSync(join(I18N_DIR, lang + '.json'), 'utf8'))
+    } catch {}
+    I18N_DICTS.set(lang, d)
+  }
+  return I18N_DICTS.get(lang)
+}
+function th(key, vars) {
+  const s = i18nDict(uiLang)[key] ?? i18nDict('zh')[key] ?? key
+  return vars ? String(s).replace(/\{(\w+)\}/g, (m2, k) => (k in vars ? String(vars[k]) : m2)) : String(s)
+}
+// LLM prompt 语言指令：注入类 prompt 按 uiLang 追加一句「用哪种语言说」。
+// uiLang 由 client POST /locale 决定（桌宠当前界面语言）；指令本身面向 LLM，不产用户可见文案。
+const LANG_RULES = {
+  general: {
+    zh: '语言：回复语言跟随主人当前输入的语言。',
+    en: "Language: match your reply to the language of the master's current input.",
+    ja: '言語：返答は主人の現在の入力の言語に合わせること。',
+    es: 'Idioma: adapta tu respuesta al idioma de la entrada actual del usuario.',
+    fr: 'Langue : adapte ta réponse à la langue de la saisie actuelle du maître.',
+    de: 'Sprache: passe die Antwort der Sprache der aktuellen Eingabe des Nutzers an.',
+    ru: 'Язык: отвечай на языке текущего ввода пользователя.',
+    pt: 'Idioma: adapta a resposta ao idioma da entrada atual do usuário.',
+  },
+  paraphrase: {
+    zh: '语言：转述输出语言必须跟随被转述原文的语言，不得换成别的语言。',
+    en: 'Language: the paraphrase must stay in the language of the source text — never switch languages.',
+    ja: '言語：言い換えは原文の言語に合わせること。他の言語に変えてはならない。',
+    es: 'Idioma: la paráfrasis debe mantenerse en el idioma del texto original — no cambies de idioma.',
+    fr: 'Langue : la reformulation doit rester dans la langue du texte source — ne change jamais de langue.',
+    de: 'Sprache: die Paraphrase muss in der Sprache des Originaltexts bleiben — nie die Sprache wechseln.',
+    ru: 'Язык: пересказ должен оставаться на языке исходного текста — не меняй язык.',
+    pt: 'Idioma: a paráfrase deve manter-se no idioma do texto original — nunca troque de idioma.',
+  },
+}
+function langRule(kind) {
+  const r = LANG_RULES[kind] || LANG_RULES.general
+  // 规则文本跟闸门走（m03543）：钉死念读语言后，规则语言跟它不跟界面语言。
+  return r[speakLang()] || r.zh
+}
+
+// prompt 里的显式目标语言名：「跟随原文语言」这种相对规则在原文混合语言时会被
+// 中文语境锚定（m03267：日文原文＋中文人设墙 → 转述照样吐中文），非 zh 分支直接点名。
+const LANG_NAMES = { zh: '中文', en: '英语', ja: '日语', es: '西班牙语', fr: '法语', de: '德语', ru: '俄语', pt: '葡萄牙语' }
+const langName = () => LANG_NAMES[speakLang()] || LANG_NAMES.zh
+
+// 回复念读语言闸门（m03543 定案）：ttsReplyLang 显式选择优先，'auto'/非法兜底 uiLang（系统语言）。
+// 念读链路全走这一道闸：转述/搭话/唤醒应答/打断 prompt 的目标语言 + 引擎语言标。
+// configRef 在 apply 顶部接住 cordis config（cfgNow 吃 .get() 热引用，PUT /settings 改完即生效）。
+const TTS_LANGS = ['zh', 'en', 'ja', 'es', 'fr', 'de', 'ru', 'pt']
+let configRef = null
+const speakLang = () => {
+  const v = cfgNow(configRef?.ttsReplyLang, 'auto')
+  return TTS_LANGS.includes(v) ? v : uiLang
+}
+
+// 念读行首标签（m03685 主人定案）：按闸门本地化。只有标签是进输出的 token，
+// 规矩文本本身保持中文——模型读规矩、按目标语言吐标签。zh/ja 全角冒号，其余半角。
+const PARA_LABELS = {
+  zh: { advice: '💡 建议：', risk: '⚠️ 风险：' },
+  en: { advice: '💡 Suggestion: ', risk: '⚠️ Risk: ' },
+  ja: { advice: '💡 提案：', risk: '⚠️ リスク：' },
+  es: { advice: '💡 Sugerencia: ', risk: '⚠️ Riesgo: ' },
+  fr: { advice: '💡 Conseil : ', risk: '⚠️ Risque : ' },
+  de: { advice: '💡 Vorschlag: ', risk: '⚠️ Risiko: ' },
+  ru: { advice: '💡 Совет: ', risk: '⚠️ Риск: ' },
+  pt: { advice: '💡 Sugestão: ', risk: '⚠️ Risco: ' },
+}
+const paraLabels = () => PARA_LABELS[speakLang()] || PARA_LABELS.zh
+
+// ===== 人设语言对齐（2027-01-01 主人定案 m00791）=====
+// 症状：念读语言钉死 en/ja/… 而人设正文是中文（AGENT.md），模型被中文人设墙拽翻
+// ——01-01 18:06 实锤：闸门见了 en、prompt 下了英文令，862 字英文答复照样转述回中文。
+// 修法：转述/搭话前拿「回复念读语言」跟人设文本语言比对，不同就把人设预翻译成念读语言、
+// 按「正文指纹＋目标语言」缓存；同语言零翻译直接走。只救念读注入的这两处，官方注入段不碰。
+// 语言清单 = DSH 现有 8 语（m00791：不扩 ko，引擎表里虽有 korean 但插件侧不加，
+// 免得 settings/client/pet/i18n 四处的选项表跟着扩、以后多出一串 bug 面）。
+const PERSONA_LANG_CACHE_FILE = join(DSH_HOME, 'yache-pet', 'persona-lang-cache.json')
+// 预翻译超时：人设最长 PERSONA_MAX_CHARS=8000 字，按转述同款每字 30ms，保底 120s。
+// 实测 3095 字人设只要 ~74s 预算的零头（同模型 880 字实测 21.2s），8000 字满载也够。
+const PERSONA_TRANSLATE_TIMEOUT_MS = 120000
+// 同一次搭话/转述里人设翻译只做一次（失败也认），别两条路各翻一遍。
+const personaLangMemo = { key: '', result: null }
+const personaFingerprint = (text) => createHash('sha256').update(text).digest('hex').slice(0, 16)
+
+// 判人设语言：启发式先挡一刀（省一次模型调用），判不出（短/混排）才问模型。
+// 模型答错或空 → 按原文继续——人设缓存按「正文指纹＋目标语言」key，判错一次
+// 锁死一次错语言，但转述规矩「不许换语言」是双保险，下次改对语言就换 key 重翻。
+function detectPersonaLang(text) {
+  const cjk = (text.match(/[㐀-鿿]/g) || []).length
+  const kana = (text.match(/[぀-ヿ]/g) || []).length
+  const hangul = (text.match(/[가-힯]/g) || []).length
+  const cyr = (text.match(/[Ѐ-ӿ]/g) || []).length
+  const lat = (text.match(/[A-Za-z]/g) || []).length
+  const total = text.replace(/\s+/g, '').length || 1
+  const ratio = (n) => n / total
+  if (ratio(kana) >= 0.15) return 'ja'
+  if (ratio(hangul) >= 0.2) return 'ko'
+  if (ratio(cyr) >= 0.2) return 'ru'
+  if (ratio(cjk) >= 0.3) return 'zh'
+  if (ratio(lat) >= 0.6) return 'en'
+  return ''
+}
+
+// 人设预翻译：返回念读语言版本的人设；同语言/判不出/失败一律返回原文（不哑）。
+// provider/model 由调用方传入（转述=会话当前模型、搭话=sessionModel），人设不改会话配置。
+async function personaLangText(ctx, cfg, personaText, provider, model, log) {
+  const target = speakLang()
+  const text = String(personaText || '')
+  if (!text || !provider || !model) return text
+  const key = personaFingerprint(text) + '|' + target
+  if (personaLangMemo.key === key) return personaLangMemo.result
+  // 同语言捷径：人设本来就是念读语言，零翻译零调用（zh 人设＋zh 念读天天走这条）。
+  if (detectPersonaLang(text) === target) {
+    personaLangMemo.key = key
+    personaLangMemo.result = text
+    return text
+  }
+  // 缓存命中（同一人设同一目标语言翻过）直接拿。
+  try {
+    const cache = readJsonSafe(PERSONA_LANG_CACHE_FILE)
+    if (cache && typeof cache === 'object' && typeof cache[key] === 'string' && cache[key]) {
+      if (log) log('人设语言对齐：缓存命中 ' + target + ' ' + cache[key].length + ' 字')
+      personaLangMemo.key = key
+      personaLangMemo.result = cache[key]
+      return cache[key]
+    }
+  } catch {
+    /* 缓存读不动就现翻 */
+  }
+  const startedAt = Date.now()
+  const assembler = new BlockAssembler()
+  try {
+    for await (const chunk of ctx.llm.stream({
+      provider,
+      model,
+      system:
+        '你是翻译。把下面【人设】完整翻译成「' + langName() + '」，' +
+        '保留全部含义、结构、条目和数字，只换语言；行首符号、人名、术语照原样保留，' +
+        '不要加任何解释、不要前后缀，直接输出译文。',
+      messages: [{ role: 'user', content: [{ type: 'text', text: '【人设】\n' + text }] }],
+      maxTokens: 8000,
+      purpose: 'dsh-yache-pet-persona-translate',
+      signal: AbortSignal.timeout(PERSONA_TRANSLATE_TIMEOUT_MS),
+    })) {
+      assembler.push(chunk)
+    }
+  } catch (err) {
+    if (log) log('人设语言对齐：翻 ' + target + ' 抛错，用原文：' + String((err && err.message) || err).slice(0, 120))
+    return text
+  }
+  const finish = assembler.finish
+  const said = blockText(assembler.blocks()).trim()
+  if (!finish || finish.kind === 'error' || finish.kind === 'aborted' || !said) {
+    if (log) log('人设语言对齐：翻 ' + target + ' 失败 kind=' + String((finish && finish.kind) || 'none') + ' ' + said.length + ' 字，用原文')
+    return text
+  }
+  if (log) log('人设语言对齐：翻 ' + target + ' 成功 ' + said.length + ' 字 用时 ' + (Date.now() - startedAt) + 'ms')
+  try {
+    const cache = readJsonSafe(PERSONA_LANG_CACHE_FILE) || {}
+    cache[key] = said
+    mkdirSync(join(DSH_HOME, 'yache-pet'), { recursive: true })
+    writeFileSync(PERSONA_LANG_CACHE_FILE, JSON.stringify(cache), 'utf8')
+  } catch {
+    /* 缓存写不进不阻断，下次现翻 */
+  }
+  personaLangMemo.key = key
+  personaLangMemo.result = said
+  return said
+}
+
 // 只认魔数，不信客户端报的 MIME（浏览器对 webp/heic 报得乱七八糟）。认不出就拒，别把任意字节存成图。
 function sniffImgExt(buf) {
   if (!buf || buf.length < 12) return ''
@@ -114,6 +308,8 @@ function composePersonaInject() {
     body,
     '',
     '（人设只约束语气、风格与行事偏好；与安全规则、工具用法或任务事实冲突时，以安全规则与事实为准。）',
+    '',
+    langRule('general'),
   ].join('\n')
   return text.replace(/\{+/g, String.fromCharCode(123))
 }
@@ -144,12 +340,14 @@ function wrapVoice(text, cfg) {
 // 而按字数算的预算给短回复只有 9~10 秒 —— 17 次退原文的用时全跟预算只差 1~14 毫秒，
 // 全是这个闸擦线掐死的，「💡 建议：」那行跟着没了。所以保底 8 秒→16 秒、封顶 20 秒→26 秒，
 // 每字 30ms 不动（平时该几秒出声还是几秒，只是不再一撞线就掐）。
+// 2027-01-01 第三次放宽：862 字长答复 26s 压线爆（aborted 26002ms → 整段退原文照念、
+// 代码串串嗓；前夜 548 字同款）。转述和主会话共用同一只常驻模型，880 字实测就要 21.2s。
 const PARAPHRASE_TIMEOUT_MS = 16000
-const PARAPHRASE_TIMEOUT_MAX_MS = 26000
+const PARAPHRASE_TIMEOUT_MAX_MS = 40000
 const PARAPHRASE_MS_PER_CHAR = 30
 // 输入截断：原来是 2000 字，但**判主次、给建议必须看到全文**，
 // 只看开头就下判断等于拍脑袋，所以提到 4000。代价是慢一点——超时预算按输入字数自动放宽
-// （见下面 timeoutMs：8s 起、每字 30ms、封顶 20s），长文本来就允许等更久。
+// （见下面 timeoutMs：16s 起、每字 30ms、封顶 40s），长文本来就允许等更久。
 const PARAPHRASE_INPUT_MAX_CHARS = 4000
 // 汇报详细度：一次 LLM 同时出「提炼汇报」和「她的建议」，不分两次调用
 // （分两次 = 双倍延迟，还割裂上下文）。三档只改长度骨架，模型/链路/回退全共用。
@@ -216,78 +414,104 @@ async function paraphraseReply(ctx, text, cfg, sessionId, logPath = PARAPHRASE_L
     paraLog('退原文：拿不到会话当前模型')
     return ''
   }
-  const name = String((cfg && cfg.personaUserName) || '').trim() || '主人'
+  const name = String((cfg && cfg.personaUserName) || '').trim() || th('common.fallback-username')
   const src = text.length > PARAPHRASE_INPUT_MAX_CHARS ? text.slice(0, PARAPHRASE_INPUT_MAX_CHARS) + '……（后面截了）' : text
   //  定案：不再「照原样压短」，改成她**自己思考判断后的汇报**——先判主次，
   // 再按 结论 → 关键数字/位置 → 要用户拍板的事 的骨架说；standard 起追加「建议」，expanded 再追加「风险」。
   //  的历史教训保留：软要求压不住长度（350 字只压到 327 字），所以长度仍是死线。
   const detail = PARAPHRASE_DETAIL[briefDetailOf(cfg)]
+  // m03685 主人定案：台词禁难念的串（代码串/公式/网址/路径/命令名/文件名），
+  // 简短英文口头短句（OK/sure 这种）例外；规矩文本中文，模型按目标语言输出替代说法。
   const briefRules =
     '【先想清楚再开口】先把那段话读明白，自己判断哪里是重点：' +
     '结果和结论先说，过程、举例、代码细节一概不提；原文里的数字和结论要照原样留着，不许改口径。\n' +
-    '【台词里别夹英文】你的话会被克隆嗓子逐字念出来，一遇到英文词、英文文件名、路径、命令名就会串到别人的嗓子上。\n' +
-    '所以台词里一个英文字母都不许出现：index.js 说成「那个文件」、actions.json 说成「那个动作表」、src\\index.js:171 说成「索引文件第一百七十一行」、重启插件说成「重载一下插件」。\n' +
-    '要指什么东西，一律用「那个文件」「那个脚本」「刚才那块」「主屏」这类中文说法；完整原文主人会在交流框里看到，你不用替他把名字念出来。\n' +
+    '【台词里别夹难念的串】你的话会被克隆嗓子逐字念出来：代码串、公式、网址、路径、命令名、英文文件名一律不进台词——\n' +
+    'index.js 说成「那个文件」、actions.json 说成「那个动作表」、src\\index.js:171 说成「索引文件第一百七十一行」、重启插件说成「重载一下插件」、网址用一句话概括它讲什么。\n' +
+    '要指什么东西，一律用「那个文件」「那个脚本」「刚才那块」「主屏」这类说法；正常的词和简短的英文口头短句（OK、sure 这种）可以保留；完整原文主人会在交流框里看到，你不用替他把名字念出来。\n' +
     '【硬性长度 · 死线】最多 ' + detail.sentences + ' 句、总共不超过 ' + detail.chars + ' 字。超了就必须砍。\n'
+  const L = paraLabels()
+  // 人设语言对齐（主人 m00791 定案）：念读语言 ≠ 人设语言就先把人设翻成念读语言，
+  // 模型读到的是同语言人设，中文人设墙拽不翻转述。失败/同语言都用原文（personaLangText 内兜底）。
+  const persona = await personaLangText(ctx, cfg, p.text, provider, model, paraLog)
   const adviceRules = detail.advice
-    ? '【你的建议 · 允许动脑，禁止编】汇报完用一行以「💡 建议：」开头（💡 这个灯泡符号必须带，一个不能少），给主人一个明确的下一步' +
+    ? '【你的建议 · 允许动脑，禁止编】汇报完用一行以「' + L.advice + '」开头（💡 这个灯泡符号必须带，一个不能少），给主人一个明确的下一步' +
       '（说清做什么、为什么先做这个）；' +
-      (detail.risk ? '之后可以再补一行以「⚠️ 风险：」开头，只点原文里真实存在的坑，最多一句。\n' : '') +
+      (detail.risk ? '之后可以再补一行以「' + L.risk + '」开头，只点原文里真实存在的坑，最多一句。\n' : '') +
       '- 这条建议必须能从原文里找到依据，是**判断**不是**新事实**：原文没出现过的具体数字、文件名、路径、时间，' +
       '一个都不许写进建议里（要指方向就说「那个目录」「这块」这种不含细节的说法）。\n' +
       '- 原文已经把下一步讲清楚了、或者没什么可建议的，这一行就整个省略，别硬凑「有什么可以帮你」这类话。\n' +
       '- 除这两个行首符号外，别处一律不加 emoji。\n'
-    : '【不要建议】这一档只汇报，不要加「💡 建议：」「⚠️ 风险：」这类段落，也不要任何 emoji。\n'
+    : '【不要建议】这一档只汇报，不要加「' + L.advice + '」「' + L.risk + '」这类段落，也不要任何 emoji。\n'
   const system =
     '你是趴在桌面上的小宠物「' + petNameOf(cfg) + '」，刚才那份答复是你自己干活得出的；' +
     '现在你要**消化它**，把最有价值的部分用自己的话汇报给' + name + '听——不是照着他再念一遍。\n' +
-    '【你的身份 · 唯一依据】\n' + p.text + '\n' +
+    '【你的身份 · 唯一依据】\n' + persona + '\n' +
     briefRules + adviceRules +
     '【怎么说】口语，像在主人耳边讲话，别用 Markdown 标题/列表/表格/代码块——你的话会被逐字念出来。' +
-    '整段话只能是中文：不许出现任何英文单词、英文文件名、路径、命令名、反引号和半角括号（克隆嗓一遇英文就串嗓）。' +
-    '只输出要念出来的话，不要解释自己在干什么。'
+    // 2027-01-01 主人定案（m00944）：8 语同一条规矩，不再分 zh/非 zh 两支——旧非 zh 支
+    // 「不许混入别的语言的…」把日常英文词也压成日化/西化（fix/build 全被翻掉）。
+    // 规矩统一成：难念的串一律不进台词；正常的词和简短英文口头短句可以保留。
+    '整段话只用「' + langName() + '」说：代码串、公式、网址、路径、命令名、英文文件名、反引号和半角括号一律不进台词（克隆嗓一遇就串嗓）；正常的词和简短的英文口头短句（OK、sure 这种）可以保留。' +
+    '只输出要念出来的话，不要解释自己在干什么。' +
+    (speakLang() === 'zh' ? '' : '\n' + langRule('paraphrase'))
   const user = '刚才那份答复：「' + src + '」'
-  const assembler = new BlockAssembler()
-  // 同一条模型路，转述（turn/end 里发）和搭话（定时器里发）谁慢谁快要有数
-  const startedAt = Date.now()
-  // 通用化规矩（v0.2.0）：预算保底 + 「别思考」提示策略，跟搭话同一条 helper（见 resolveEffortHint）。
-  const effort = await resolveEffortHint(ctx, cfg, provider, model, paraLog)
-  const streamOpts = {
-    provider,
-    model,
-    system,
-    messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
-    // 预算 = max(汇报设计值, 保底)：提示词已压着长度，保底只是给「默认思考」的引擎留思考余量，
-    // 不思考的引擎一个字不多生成（生成到正文结束就停）。
-    maxTokens: Math.max(detail.maxTokens, budgetFloor(cfg)),
-    purpose: 'dsh-yache-pet-paraphrase',
-    signal: AbortSignal.timeout(timeoutMs),
-  }
-  if (effort) streamOpts.reasoningEffort = effort
-  try {
-    // purpose 的 LlmRequestPurposeMap 只是 TS 声明（咱是 JS 文件，运行期 adapters 不拒未知 purpose）。
-    for await (const chunk of ctx.llm.stream(streamOpts)) {
-      assembler.push(chunk)
+  // 掐线重试一次（2027-01-01 主人定刀）：实测本地模型服务器卡死约 6 分钟，
+  // 转述撞进窗口 40 秒零 token 被 AbortSignal 掐掉、整段退原文照念。
+  // 零字被掐 → 等 3 秒再试一次；有半截字就不重试（半路接手是另一刀，当时没修）。
+  for (let attempt = 1; ; attempt++) {
+    const assembler = new BlockAssembler()
+    // 同一条模型路，转述（turn/end 里发）和搭话（定时器里发）谁慢谁快要有数
+    const startedAt = Date.now()
+    // 通用化规矩（v0.2.0）：预算保底 + 「别思考」提示策略，跟搭话同一条 helper（见 resolveEffortHint）。
+    const effort = await resolveEffortHint(ctx, cfg, provider, model, paraLog)
+    const streamOpts = {
+      provider,
+      model,
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+      // 预算 = max(汇报设计值, 保底)：提示词已压着长度，保底只是给「默认思考」的引擎留思考余量，
+      // 不思考的引擎一个字不多生成（生成到正文结束就停）。
+      maxTokens: Math.max(detail.maxTokens, budgetFloor(cfg)),
+      purpose: 'dsh-yache-pet-paraphrase',
+      signal: AbortSignal.timeout(timeoutMs),
     }
-  } catch (err) {
-    paraLog('退原文：' + paraFailReason(err))
+    if (effort) streamOpts.reasoningEffort = effort
+    let fail = ''
+    let finish = null
+    try {
+      // purpose 的 LlmRequestPurposeMap 只是 TS 声明（咱是 JS 文件，运行期 adapters 不拒未知 purpose）。
+      for await (const chunk of ctx.llm.stream(streamOpts)) {
+        assembler.push(chunk)
+      }
+      // stream 对 provider/adapter 失败一律不抛，失败在 finish 里（kind: error / aborted）。
+      finish = assembler.finish
+      if (!finish || finish.kind === 'error' || finish.kind === 'aborted') {
+        fail = 'finish kind=' + String((finish && finish.kind) || 'none') + ' 用时 ' + (Date.now() - startedAt) + 'ms'
+      }
+    } catch (err) {
+      fail = paraFailReason(err) + ' 用时 ' + (Date.now() - startedAt) + 'ms'
+    }
+    if (!fail) {
+      const blocks = assembler.blocks() || []
+      const said = blockText(blocks).trim()
+      if (said) {
+        paraLog('转述成功：' + said.length + ' 字 用时 ' + (Date.now() - startedAt) + 'ms' + (attempt > 1 ? '（第 ' + attempt + ' 次尝试）' : ''))
+        return said
+      }
+      // TEMP-DIAG：输出为空时把 finish.kind 和块类型清单打出来，定位是 reasoning 块/maxTokens 截断还是模型空回
+      paraLog('退原文：转述输出为空 finish=' + String((finish && finish.kind) || 'none') + ' blocks=[' + blocks.map((b) => (b && b.type) || '?').join(',') + '] 块数=' + blocks.length + ' 用时 ' + (Date.now() - startedAt) + 'ms')
+      return ''
+    }
+    // 被掐的处理：零字才重试一次；有半截字就照旧退原文（不重试也不接手）。
+    const partial = blockText(assembler.blocks() || []).trim()
+    if (attempt === 1 && !partial) {
+      paraLog('掐线零字，3 秒后重试一次：' + fail)
+      await new Promise((r) => setTimeout(r, 3000))
+      continue
+    }
+    paraLog('退原文：' + fail + (partial ? ' 半截 ' + partial.length + ' 字不重试' : ''))
     return ''
   }
-  // stream 对 provider/adapter 失败一律不抛，失败在 finish 里（kind: error / aborted）。
-  const finish = assembler.finish
-  if (!finish || finish.kind === 'error' || finish.kind === 'aborted') {
-    paraLog('退原文：finish kind=' + String((finish && finish.kind) || 'none') + ' 用时 ' + (Date.now() - startedAt) + 'ms')
-    return ''
-  }
-  const blocks = assembler.blocks() || []
-  const said = blockText(blocks).trim()
-  if (said) {
-    paraLog('转述成功：' + said.length + ' 字 用时 ' + (Date.now() - startedAt) + 'ms')
-  } else {
-    // TEMP-DIAG：输出为空时把 finish.kind 和块类型清单打出来，定位是 reasoning 块/maxTokens 截断还是模型空回
-    paraLog('退原文：转述输出为空 finish=' + String((finish && finish.kind) || 'none') + ' blocks=[' + blocks.map((b) => (b && b.type) || '?').join(',') + '] 块数=' + blocks.length + ' 用时 ' + (Date.now() - startedAt) + 'ms')
-  }
-  return said
 }
 
 // 勿扰时段判定。写法照大肥鱼的交易时段表
@@ -422,18 +646,18 @@ let weatherCache = { at: 0, city: '', text: '' }
 // wttr.in 的 weatherCode → 中文（克隆嗓遇英文串嗓，只喂中文）
 const wxCn = (code) => {
   const c = Number(code)
-  if (c === 113) return '晴'
-  if (c === 116) return '多云转晴'
-  if (c === 119) return '多云'
-  if (c === 122) return '阴'
-  if (c === 143 || c === 248 || c === 260) return '雾'
-  if (c === 149) return '霾'
-  if (c === 176 || c === 263 || c === 266 || (c >= 281 && c <= 314) || c === 353 || c === 356) return '有雨'
-  if (c === 200 || (c >= 386 && c <= 399)) return '雷阵雨'
-  if ((c >= 332 && c <= 338) || (c >= 400 && c <= 421) || c === 85 || c === 86 || c === 771 || c === 772) return '有雪'
-  return '天气'
+  if (c === 113) return th('bubble.weather.wx.sunny')
+  if (c === 116) return th('bubble.weather.wx.cloudy-sunny')
+  if (c === 119) return th('bubble.weather.wx.cloudy')
+  if (c === 122) return th('bubble.weather.wx.overcast')
+  if (c === 143 || c === 248 || c === 260) return th('bubble.weather.wx.fog')
+  if (c === 149) return th('bubble.weather.wx.haze')
+  if (c === 176 || c === 263 || c === 266 || (c >= 281 && c <= 314) || c === 353 || c === 356) return th('bubble.weather.wx.rain')
+  if (c === 200 || (c >= 386 && c <= 399)) return th('bubble.weather.wx.thunder')
+  if ((c >= 332 && c <= 338) || (c >= 400 && c <= 421) || c === 85 || c === 86 || c === 771 || c === 772) return th('bubble.weather.wx.snow')
+  return th('bubble.weather.wx.unknown')
 }
-const omCn = (c) => (c === 0 ? '晴' : c <= 2 ? '多云转晴' : c === 3 ? '阴' : c <= 48 ? '雾' : c <= 67 ? '有雨' : c <= 77 ? '有雪' : c <= 82 ? '阵雨' : c >= 95 ? '雷阵雨' : '天气')
+const omCn = (c) => (c === 0 ? th('bubble.weather.wx.sunny') : c <= 2 ? th('bubble.weather.wx.cloudy-sunny') : c === 3 ? th('bubble.weather.wx.overcast') : c <= 48 ? th('bubble.weather.wx.fog') : c <= 67 ? th('bubble.weather.wx.rain') : c <= 77 ? th('bubble.weather.wx.snow') : c <= 82 ? th('bubble.weather.wx.shower') : c >= 95 ? th('bubble.weather.wx.thunder') : th('bubble.weather.wx.unknown'))
 async function weatherFacts(city) {
   const now = Date.now()
   if (weatherCache.city === city && weatherCache.text && now - weatherCache.at < 30 * 60000) return weatherCache.text
@@ -445,7 +669,7 @@ async function weatherFacts(city) {
       const c = j.current_condition && j.current_condition[0]
       const d = j.weather && j.weather[0]
       if (c && c.temp_C) {
-        text = city + '现在' + c.temp_C + '℃、体感' + (c.FeelsLikeC || c.temp_C) + '℃、' + wxCn(c.weatherCode) + '、湿度' + c.humidity + '%' + (d && d.mintempC ? '、今日气温' + d.mintempC + '到' + d.maxtempC + '℃' : '')
+        text = th(d && d.mintempC ? 'bubble.weather.1' : 'bubble.weather.0', { city, temp: c.temp_C, feels: c.FeelsLikeC || c.temp_C, wx: wxCn(c.weatherCode), humidity: c.humidity, min: d ? d.mintempC : '', max: d ? d.maxtempC : '' })
       }
     }
   } catch {
@@ -458,7 +682,7 @@ async function weatherFacts(city) {
       if (hit) {
         const w = await fetch('https://api.open-meteo.com/v1/forecast?latitude=' + hit.latitude + '&longitude=' + hit.longitude + '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto', { signal: AbortSignal.timeout(9000) }).then((r) => r.json())
         const cu = w.current
-        if (cu) text = city + '现在' + Math.round(cu.temperature_2m) + '℃、体感' + Math.round(cu.apparent_temperature) + '℃、' + omCn(cu.weather_code) + '、湿度' + cu.relative_humidity_2m + '%' + (w.daily && w.daily.temperature_2m_min ? '、今日气温' + Math.round(w.daily.temperature_2m_min[0]) + '到' + Math.round(w.daily.temperature_2m_max[0]) + '℃' : '')
+        if (cu) text = th(w.daily && w.daily.temperature_2m_min ? 'bubble.weather.1' : 'bubble.weather.0', { city, temp: Math.round(cu.temperature_2m), feels: Math.round(cu.apparent_temperature), wx: omCn(cu.weather_code), humidity: cu.relative_humidity_2m, min: w.daily ? Math.round(w.daily.temperature_2m_min[0]) : '', max: w.daily ? Math.round(w.daily.temperature_2m_max[0]) : '' })
       }
     } catch {
       /* 两条路都挂＝离线 */
@@ -518,9 +742,10 @@ async function balanceFacts() {
       const b = infos.find((x) => x && x.currency === 'CNY') || infos[0]
       const total = b ? Number(b.total_balance) : NaN
       if (Number.isFinite(total)) {
-        text = 'DeepSeek 账户余额 ' + total.toFixed(2) + ' 元'
-        if (j.is_available === false) text += '，已经扣不动了，调用会直接报欠费'
-        else if (total < 2) text += '，快见底了，该充了'
+        text = j.is_available === false
+          ? th('bubble.balance.1', { n: total.toFixed(2) })
+          : total < 2 ? th('bubble.balance.2', { n: total.toFixed(2) })
+            : th('bubble.balance.0', { n: total.toFixed(2) })
       }
     }
   } catch {
@@ -543,19 +768,23 @@ async function proactiveLine(ctx, cfg, sessionId, prev, weather, balance) {
   }
   const startedAt = Date.now()
   proactiveLog('尝试：路线 ' + route.from + ' ' + route.provider + '/' + String(route.model).slice(0, 48))
+  // 人设语言对齐：同转述那条路——念读语言 ≠ 人设语言就翻一份，中文墙拽不翻搭话。
+  const personaText = await personaLangText(ctx, cfg, persona.text, route.provider, route.model, proactiveLog)
   // 到点要报的事实（天气/余额可同时到点，合成一段喂给模型，别让两条指令打架）
   const facts = [weather ? '天气事实：' + weather : '', balance ? '余额事实：' + balance : ''].filter(Boolean).join('\n')
   const sys =
     '你是桌面桌宠「' + petNameOf(cfg) + '」，正主人在用电脑干活，你想主动搭一句话。\n' +
-    '【身份与说话方式】\n' + persona.text.slice(0, 1200) + '\n' +
+    '【身份与说话方式】\n' + personaText.slice(0, 1200) + '\n' +
     '【这一句的硬要求】\n' +
     (facts
       ? '- 这次要报事实：把下面的事实揉进你关心的口吻里，总共不超过 45 字，数字照常念，别一条条罗列。\n  ' + facts + '\n'
       : '- 最多两句、总共不超过 30 字，能一句就一句。\n- 顺着当下：陪一句、关心一句、或逗一句都行；不知道说什么就安静点，别硬找话。\n') +
     '- 别提问要他回答、别汇报任务、别说「有什么可以帮你」这类客服话、别用 Markdown。\n' +
-    '- 这句话里不许出现英文单词、英文文件名或路径——克隆嗓一遇英文就串到别人嗓子上。\n' +
+    // 同款分支一并统一（主人 m00960：其它 7 语跟中文转述一个待遇）。
+    '- 这句话只用「' + langName() + '」说：代码串、公式、网址、路径、命令名、英文文件名、反引号一律不进台词——克隆嗓一遇就串嗓；正常的词和简短的英文口头短句（OK、sure 这种）可以保留。\n' +
     (prev ? '- 上一句你说过：「' + prev + '」，这句别再重复同样的说法。\n' : '') +
-    '- 直接输出那一句，不要引号、不要前后缀。'
+    '- 直接输出那一句，不要引号、不要前后缀。' +
+    (speakLang() === 'zh' ? '' : '\n' + langRule('general'))
   // 通用化规矩（v0.2.0）：预算保底 + 提示策略，跟转述同一条 helper（见 resolveEffortHint）。
   const effort = await resolveEffortHint(ctx, cfg, route.provider, route.model, proactiveLog)
   const streamOpts = {
@@ -639,6 +868,7 @@ const SETTINGS_KEYS = [
   'micEnabled', 'sttEngine', 'vadMaxSec', 'vadSilenceSec', 'vadNovoiceSec', 'waveStyle',
   'ttsEngine', 'ttsVoice', 'ttsEnabled', 'silentMode',
   'ttsCloneEnabled', 'ttsQuant', 'ttsDevice', 'ttsTemperature', 'ttsResidentSec', 'ttsSpeed', 'ttsEngineDir', 'ttsEngineSrc',
+  'ttsReplyLang',
   'ttsVoiceVariant', 'ttsVoiceModelSize', 'ttsSpeaker', 'ttsInstruct',
   'speakReplies', 'speakProactive', 'bubbleEnabled', 'bubbleTyping', 'speakWave', 'replyRevealDelaySec',
   'bubbleFontFamily', 'bubbleFontSize', 'bubbleFontWeight', 'bubbleFontColor', 'bubbleBgColor', 'bubbleBgOpacity',
@@ -750,18 +980,18 @@ function stripUi(t) {
 // tool/call 事件 payload = { turn, step, callId, name, arguments }（dsh-tools/lib/pipeline.js 查实）。
 const ACTIVITY_KINDS = [
   // 气泡念读文案一律称「主人」（主人 2026-12-06 定案换回）：「我在阅读主人的资料…」，别说「你的」。
-  [/^read$/i, '正在读文件', '我正在阅读主人的资料…'],
-  [/^read_?image$/i, '正在看图片', '我正在看图…'],
-  [/^(grep|glob|search|list|.*_inspect)$/i, '正在检索', '我正在主人电脑里找东西…'],
-  [/^write$/i, '正在写文件', '我正在替主人写下来…'],
-  [/^(edit|apply_patch)$/i, '正在改文件', '我正在替主人改代码…'],
-  [/^(bash|pwsh|exec_command|terminal.*)$/i, '正在运行命令', '我正在替主人跑命令…'],
-  [/^(run_code|python|node)$/i, '正在跑代码', '我正在替主人跑一段代码…'],
-  [/^web_?search$/i, '正在搜网页', '我正在上网替主人查资料…'],
-  [/^web_?fetch$/i, '正在读网页', '我正在替主人读这个网页…'],
-  [/^(subagent.*|spawn_.*|task)$/i, '正在派子代理', '我正吩咐小家伙们替主人办事…'],
-  [/^(todo_write|.*goal.*)$/i, '正在盘计划', '我正在替主人盘算这一步…'],
-  [/^(ask_user.*|question.*)$/i, '正在等你确认', '我在等主人点头…'],
+  [/^read$/i, 'activity.read', 'activity.read-persona'],
+  [/^read_?image$/i, 'activity.read_image', 'activity.read_image-persona'],
+  [/^(grep|glob|search|list|.*_inspect)$/i, 'activity.search', 'activity.search-persona'],
+  [/^write$/i, 'activity.write', 'activity.write-persona'],
+  [/^(edit|apply_patch)$/i, 'activity.edit', 'activity.edit-persona'],
+  [/^(bash|pwsh|exec_command|terminal.*)$/i, 'activity.command', 'activity.command-persona'],
+  [/^(run_code|python|node)$/i, 'activity.code', 'activity.code-persona'],
+  [/^web_?search$/i, 'activity.web_search', 'activity.web_search-persona'],
+  [/^web_?fetch$/i, 'activity.web_fetch', 'activity.web_fetch-persona'],
+  [/^(subagent.*|spawn_.*|task)$/i, 'activity.subagent', 'activity.subagent-persona'],
+  [/^(todo_write|.*goal.*)$/i, 'activity.plan', 'activity.plan-persona'],
+  [/^(ask_user.*|question.*)$/i, 'activity.waiting', 'activity.waiting-persona'],
 ]
 const DETAIL_KEYS = ['title', 'description', 'objective', 'task', 'task_name', 'name', 'question', 'prompt', 'message', 'command', 'cmd', 'queries', 'query', 'pattern', 'url', 'uri', 'file_path', 'path', 'target', 'action', 'status']
 // 工具名 → 她的动作档。
@@ -782,12 +1012,12 @@ function workStatusOf(name) {
   return 'working'
 }
 function activityTitle(name, args, style) {
-  let kind = '正在干活'
-  let said = '我正在替主人忙一下…'
+  let kind = th('activity.default')
+  let said = th('activity.default-persona')
   for (const [re, label, line] of ACTIVITY_KINDS) {
     if (re.test(name || '')) {
-      kind = label
-      said = line
+      kind = th(label)
+      said = th(line)
       break
     }
   }
@@ -927,7 +1157,7 @@ function matchPinyinWake(t, w) {
 // 数据目录默认 %LOCALAPPDATA%\dsh-yache-pet（音色库/台账/模型/python/CUDA 包全在这）；
 // 首次可一键导入 Hermes 现成引擎（复用它的 venv+模型，零下载）。
 // 模型懒加载、每次念完释放显存、闲置自动退出（worker 自带看门狗），所以常驻不占资源。
-const TTS_PREVIEW_TEXT = (cfg) => '你好呀主人，我是' + petNameOf(cfg) + '，这是我的新嗓子。'
+const TTS_PREVIEW_TEXT = (cfg) => th('tts.preview-text', { name: petNameOf(cfg) })
 const TTS_NAME_MAX = 40 // 跟 Hermes api.py 的 _WAKE/_VOICE 名字上限一致
 // —— 下载中心常量（照 Hermes download.py:58-79 钉死；换 DSH 专属仓库时改这几行 + 同步 SHA/字节数）——
 const HF_REPO = 'Serveurperso/Qwen3-TTS-GGUF'
@@ -947,12 +1177,12 @@ const GH_PROXIES = ['https://ghfast.top/', 'https://ghproxy.net/', 'https://gh-p
 const PIP_PACKAGES = ['numpy', 'soundfile', 'huggingface_hub'] // GGML 路线实测硬依赖（torch-free，vendor/faster_qwen3_tts model.py 有 torch 占位回落）
 // 模型目录（HF 上真实存在、Hermes 同款表；mb = talker+tokenizer 合计）
 const MODEL_CATALOG = [
-  { combo: '1.7b-base', quant: 'q8_0', mb: 2391, label: '1.7B 克隆底座 · Q8_0（推荐，Hermes 同款调校档）' },
-  { combo: '1.7b-base', quant: 'q4_k_m', mb: 1455, label: '1.7B 克隆底座 · Q4_K_M（省显存）' },
-  { combo: '0.6b-base', quant: 'q8_0', mb: 1284, label: '0.6B 克隆底座 · Q8_0（最省）' },
-  { combo: '0.6b-base', quant: 'q4_k_m', mb: 884, label: '0.6B 克隆底座 · Q4_K_M' },
-  { combo: '1.7b-customvoice', quant: 'q8_0', mb: 2391, label: '1.7B 内置音色+方言 · Q8_0' },
-  { combo: '1.7b-voicedesign', quant: 'q8_0', mb: 2391, label: '1.7B 描述造声 · Q8_0' },
+  { combo: '1.7b-base', quant: 'q8_0', mb: 2391, label: th('settings.clone.model.1.7b-base-q8') },
+  { combo: '1.7b-base', quant: 'q4_k_m', mb: 1455, label: th('settings.clone.model.1.7b-base-q4') },
+  { combo: '0.6b-base', quant: 'q8_0', mb: 1284, label: th('settings.clone.model.0.6b-base-q8') },
+  { combo: '0.6b-base', quant: 'q4_k_m', mb: 884, label: th('settings.clone.model.0.6b-base-q4') },
+  { combo: '1.7b-customvoice', quant: 'q8_0', mb: 2391, label: th('settings.clone.model.1.7b-customvoice') },
+  { combo: '1.7b-voicedesign', quant: 'q8_0', mb: 2391, label: th('settings.clone.model.1.7b-voicedesign') },
 ]
 function comboFiles(combo, quant) {
   const q = String(quant || '').toUpperCase()
@@ -966,8 +1196,8 @@ const TALKER_RE = /^qwen-talker-(0\.6b|1\.7b)-(base|customvoice|voicedesign)-(Q4
 const TOK_RE = /^qwen-tokenizer-12hz-(Q4_K_M|Q8_0)\.gguf$/i
 function scanModelDir(dir) {
   const d = String(dir || '').trim().replace(/[\\/]+$/, '')
-  if (!d) return { error: '没选目录' }
-  if (!existsSync(d)) return { error: '目录不存在：' + d }
+  if (!d) return { error: th('settings.clone.scan.no-dir') }
+  if (!existsSync(d)) return { error: th('settings.clone.scan.dir-missing', { dir: d }) }
   const talkers = (mdir) => {
     try {
       return readdirSync(mdir).filter((f) => TALKER_RE.test(f))
@@ -982,11 +1212,11 @@ function scanModelDir(dir) {
     base = d
   } else if (talkers(d).length) {
     const leaf = d.split(/[\\/]/).pop() || ''
-    if (!/^models$/i.test(leaf)) return { error: '这个目录里直接是 .gguf，但引擎只读 <模型根>\\models。请选它的上一层（含 models 子文件夹）' }
+    if (!/^models$/i.test(leaf)) return { error: th('settings.clone.scan.leaf-gguf') }
     mdir = d
     base = d.replace(/[\\/][^\\/]+$/, '')
   } else {
-    return { error: '这个目录（或其 models 子目录）里没找到 qwen-talker-*.gguf。请选模型根目录（含 models 子文件夹，里面有 qwen-talker-*.gguf）' }
+    return { error: th('settings.clone.scan.no-gguf') }
   }
   let toks = []
   try {
@@ -1002,7 +1232,7 @@ function scanModelDir(dir) {
     const cat = MODEL_CATALOG.find((c) => c.combo === combo && c.quant === quant)
     tiers.push({ combo, size: m[1], variant: m[2], quant, label: cat ? cat.label : combo + ' · ' + m[3], mb: cat ? cat.mb : 0 })
   }
-  if (!tiers.length) return { error: '找到 .gguf 但档位不配套（缺对应的 qwen-tokenizer-12hz-*.gguf）。请确认模型下全' }
+  if (!tiers.length) return { error: th('settings.clone.scan.tier-mismatch') }
   return { base, mdir, tiers }
 }
 function readJsonSafe(p) {
@@ -1242,18 +1472,18 @@ const VRAM_Q4 = 1490
 const VRAM_MARGIN = 512
 function ttsRecommend(vram) {
   const { hasNvidia, freeVram } = vram
-  if (!hasNvidia) return { quant: 'q4_k_m', device: 'cpu', text: '省显存 · Q4_K_M · CPU', reason: '无 NVIDIA 显卡，走 CPU' }
+  if (!hasNvidia) return { quant: 'q4_k_m', device: 'cpu', text: th('settings.tts.recommend.cpu'), reason: th('settings.tts.recommend.reason-cpu') }
   const quant = freeVram != null && freeVram >= VRAM_Q8 + VRAM_MARGIN ? 'q8_0' : 'q4_k_m'
-  const qLabel = quant === 'q8_0' ? '高画质 · Q8_0' : '省显存 · Q4_K_M'
-  const reason = quant === 'q8_0' ? '空闲显存 ' + freeVram + ' MiB，够 Q8_0' : '空闲显存 ' + (freeVram != null ? freeVram + ' MiB' : '未知') + '，Q4_K_M 更稳'
+  const qLabel = quant === 'q8_0' ? th('settings.tts.recommend.q8-label') : th('settings.tts.recommend.q4-label')
+  const reason = quant === 'q8_0' ? th('settings.tts.recommend.reason-q8', { vram: freeVram }) : freeVram != null ? th('settings.tts.recommend.reason-q4', { vram: freeVram }) : th('settings.tts.recommend.reason-unknown')
   return { quant, device: 'cuda', text: qLabel + ' · GPU（CUDA）', reason }
 }
 // 按设置+显存算引擎实际会走的后端（auto=GPU 优先，跟 Hermes 一致；真 OOM 由引擎显存闸门运行时回落）。
 function ttsSelected(cfg, vram) {
   const d = String(cfg?.ttsDevice || 'auto').trim().toLowerCase()
-  if (d === 'cpu') return 'CPU'
-  if (d === 'cuda') return vram.hasNvidia ? 'GPU（CUDA）' : 'CPU（无 N 卡，自动回落）'
-  return vram.hasNvidia ? 'GPU（CUDA）' : 'CPU'
+  if (d === 'cpu') return th('settings.tts.selected.cpu')
+  if (d === 'cuda') return vram.hasNvidia ? th('settings.tts.selected.gpu') : th('settings.tts.selected.cpu-fallback')
+  return vram.hasNvidia ? th('settings.tts.selected.gpu') : th('settings.tts.selected.cpu')
 }
 // 验证签名：试听/保存出声通过才写，TTS 灯按它点亮。三个都是纯函数（只吃 spec/p），
 // 提到顶层供顶层 ttsStatus 与 apply 内路由共用——原先嵌在 apply 里，顶层 ttsStatus 调不到 → /tts/status 500。
@@ -1293,11 +1523,11 @@ function ttsStatus(cfg) {
   const cudaDir = join(p.home, 'yache-cuda')
   const cudaPack = ['qwen.dll', 'ggml-cuda.dll', 'cublas64_12.dll'].every((f) => existsSync(join(cudaDir, f)))
   const missing = !existsSync(p.py)
-    ? '找不到引擎 python：' + p.py
+    ? th('tts.status.missing-py', { py: p.py })
     : !existsSync(p.worker)
-      ? '找不到引擎脚本：' + p.worker
+      ? th('tts.status.missing-worker', { worker: p.worker })
       : models.length === 0
-        ? '模型目录没有 .gguf：' + join(p.base, 'models')
+        ? th('tts.status.missing-models', { dir: join(p.base, 'models') })
         : ''
   return {
     enabled: cfg?.ttsCloneEnabled !== false,
@@ -1354,7 +1584,7 @@ function wavFromPcm(chunks, rate) {
 // 只给「自动识别台词」喂 STT 用，绝不碰克隆用的原始文件。纯 Node 零依赖。
 function toCanonical16kMono(buf) {
   const d = Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
-  if (d.length < 44 || d.toString('ascii', 0, 4) !== 'RIFF' || d.toString('ascii', 8, 12) !== 'WAVE') throw new Error('不是 RIFF/WAVE 文件')
+  if (d.length < 44 || d.toString('ascii', 0, 4) !== 'RIFF' || d.toString('ascii', 8, 12) !== 'WAVE') throw new Error(th('tts.wave-not-wave'))
   // 按 size 逐块走找 fmt 与 data（容忍 data 前的 LIST/INFO）；size 不可信时退回按字面量扫。
   let fmt = null, dataOff = -1, dataSize = 0
   for (let o = 12; o + 8 <= d.length; ) {
@@ -1369,7 +1599,7 @@ function toCanonical16kMono(buf) {
   }
   if (!fmt) { const i = d.indexOf('fmt '); if (i >= 0) fmt = { body: i + 8, sz: d.readUInt32LE(i + 4) } }
   if (dataOff < 0) { const i = d.indexOf('data'); if (i >= 0) { dataOff = i + 4; dataSize = Math.max(0, Math.min(d.readUInt32LE(i + 4), d.length - i - 4)) } }
-  if (!fmt || dataOff < 0) throw new Error('WAV 缺 fmt 或 data 块')
+  if (!fmt || dataOff < 0) throw new Error(th('tts.wave-no-fmt-data'))
   let format = d.readUInt16LE(fmt.body)
   const channels = d.readUInt16LE(fmt.body + 2) || 1
   const rate = d.readUInt32LE(fmt.body + 4)
@@ -1379,7 +1609,7 @@ function toCanonical16kMono(buf) {
   const bytesPer = Math.max(1, bits >> 3)
   const frameBytes = bytesPer * ch
   const frames = Math.floor(dataSize / frameBytes)
-  if (frames <= 0 || !rate) throw new Error('WAV 没有可解码的 PCM 数据')
+  if (frames <= 0 || !rate) throw new Error(th('tts.wave-no-pcm'))
   const isFloat = format === 3
   const readSample = (base, c) => {
     const off = base + c * bytesPer
@@ -1484,8 +1714,8 @@ async function httpDownload(url, dest, onProgress, cancelRef, timeoutMs = 0, exp
     done = 0
     return httpDownload(url, dest, onProgress, cancelRef, timeoutMs)
   }
-  if (res.status === 404) throw new Error('404 找不到：' + url)
-  if (!res.ok && res.status !== 206) throw new Error('HTTP ' + res.status + '：' + url)
+  if (res.status === 404) throw new Error(th('download.not-found', { url }))
+  if (!res.ok && res.status !== 206) throw new Error(th('download.http-error', { status: res.status, url }))
   const total = res.status === 206
     ? Number(res.headers.get('content-range')?.split('/')[1] || 0) // 206：content-range 的总长就是全长
     : Number(res.headers.get('content-length') || 0) // 200：远端回全量，done 下面清零
@@ -1517,7 +1747,7 @@ async function httpDownload(url, dest, onProgress, cancelRef, timeoutMs = 0, exp
           ? Promise.race([
               readP,
               new Promise((_, rej) => {
-                stallT = setTimeout(() => rej(new Error('下载卡死（60s 没字节）')), 60000)
+                stallT = setTimeout(() => rej(new Error(th('download.stalled'))), 60000)
                 stallT.unref?.()
               }),
             ]).finally(() => stallT && clearTimeout(stallT))
@@ -1539,7 +1769,7 @@ async function httpDownload(url, dest, onProgress, cancelRef, timeoutMs = 0, exp
         winStart = Date.now()
         winBytes = 0
         if (slowRun >= SLOW_ROUNDS) {
-          slowTrip = '这个源太慢（' + Math.round(bps / 1024) + ' KB/s 连续 ' + (SLOW_WINDOW * SLOW_ROUNDS) / 1000 + ' 秒），换下一个源续传：' + url
+          slowTrip = th('download.slow', { kb: Math.round(bps / 1024), secs: (SLOW_WINDOW * SLOW_ROUNDS) / 1000, url })
           try {
             reader.cancel()
           } catch {}
@@ -1552,9 +1782,9 @@ async function httpDownload(url, dest, onProgress, cancelRef, timeoutMs = 0, exp
     await new Promise((ok) => ws.close(ok))
   }
   if (slowTrip) throw new Error(slowTrip)
-  if (done === 0) throw new Error('下载 0 字节：' + url + ' 没吐数据（可能被墙 / 连接断），换源重试')
-  if (expectedBytes && done < expectedBytes) throw new Error('下载不完整（' + done + '/' + expectedBytes + '）：' + url)
-  if (total && done < total) throw new Error('下载中断（' + done + '/' + total + '），再点一次续传')
+  if (done === 0) throw new Error(th('download.zero-bytes', { url }))
+  if (expectedBytes && done < expectedBytes) throw new Error(th('download.incomplete', { done, total: expectedBytes, url }))
+  if (total && done < total) throw new Error(th('download.interrupted', { done, total, url }))
   try {
     if (existsSync(dest)) {
       const { unlinkSync } = await import('node:fs')
@@ -1577,10 +1807,10 @@ async function downloadFirst(urls, dest, expectedBytes, onProgress, cancelRef, t
     } catch (e) {
       lastErr = e
       if (String(e?.message) === '__cancelled__') throw e
-      onLog?.('这个源不行，换下一个：' + (e?.message || e))
+      onLog?.(th('download.source-switch', { error: e?.message || e }))
     }
   }
-  throw lastErr || new Error('所有下载源都失败：' + urls.join(' , '))
+  throw lastErr || new Error(th('download.all-failed', { urls: urls.join(' , ') }))
 }
 async function sha256File(p, onProgress) {
   const { createHash } = await import('node:crypto')
@@ -1637,17 +1867,17 @@ async function ensureElectron(log) {
   const zip = join(process.env.TEMP || join(homedir(), 'AppData', 'Local', 'Temp'), 'yache-electron-' + ELECTRON_VER + '.zip')
   electronState = { phase: 'downloading', completedBytes: 0, totalBytes: ELECTRON_BYTES, error: '' }
   try {
-    log?.('开始下载 Electron ' + ELECTRON_VER + '（约 138MB）…')
+    log?.(th('electron.log.start', { ver: ELECTRON_VER }))
     await downloadFirst(ELECTRON_URLS, zip, ELECTRON_BYTES, (done, total) => { electronState.completedBytes = done; if (total) electronState.totalBytes = total }, null, 20 * 60 * 1000, log)
     mkdirSync(dir, { recursive: true }) // tar -C 不自建目标目录，先建好
-    log?.('解压到 ' + dir + ' …')
+    log?.(th('electron.log.unzip', { dir }))
     await runTool('tar', ['-xf', zip, '-C', dir], dir, 5 * 60 * 1000)
     exe = findElectron()
     electronState = { phase: exe ? 'ready' : 'error', completedBytes: 0, totalBytes: ELECTRON_BYTES, error: exe ? '' : '解压后仍找不到 electron.exe' }
-    log?.(exe ? 'Electron 就绪：' + exe : electronState.error)
+    log?.(exe ? th('electron.log.ready', { exe }) : electronState.error)
   } catch (e) {
     electronState = { phase: 'error', completedBytes: 0, totalBytes: ELECTRON_BYTES, error: String(e?.message || e) }
-    log?.('Electron 自动下载失败：' + electronState.error)
+    log?.(th('desktop.electron-download-failed', { error: electronState.error }))
   }
   try { unlinkSync(zip) } catch {}
   return exe
@@ -1656,10 +1886,12 @@ async function ensureElectron(log) {
 export const inject = ['webServer', 'sessionController', 'llm', 'connection', 'systemPrompt']
 
 // STT 服务没挂载时的统一文案（只这一条路，别各写各的）：ctx.speechToText 不在 = 用户没开 DSH 官方「语音输入」bundle。
-const STT_OFF = 'DSH 的「语音输入」没启用：去 DSH 设置 →「实验性插件」→ 打开「语音输入」（SenseVoice 依赖和模型由它自己装，我们不再自带）'
+const STT_OFF = () => th('stt.off')
 
 export function apply(ctx, config) {
   if (config?.enabled === false) return
+  // 回复念读语言闸门：模块级 speakLang() 经这个引用实时读 cordis config。
+  configRef = config
   // 插件能跑起来就说明没被卸载：把上一轮 dispose 留下的待清理标记抹掉（更新场景每次都走到）。
   clearPendingCleanup(config)
 
@@ -1782,20 +2014,20 @@ export function apply(ctx, config) {
   let remoteAmpAt = 0
   // 把一段文本以用户消息发进指定会话；成功回 null，失败回错误文案（/transcribe 和 /wakeword 共用）。
   // 失败文案一律中文：它会直接进桌宠打字机气泡，用户不该看到宿主的英文堆栈。
-  const FOLLOW_NO_SESSION = '我还没认出主人要跟我说哪个对话——主人在交流框点一下，我就能听见了'
-  const FOLLOW_BAD_SESSION = '那个对话窗口好像已经关掉了，主人点一下交流框我就能接上'
+  const FOLLOW_NO_SESSION = () => th('follow.no-session')
+  const FOLLOW_BAD_SESSION = () => th('follow.bad-session')
   async function sendFollowup(targetSession, sent) {
     try {
       // resolveAgent 返回的是 ApiSessionAgentResult 判别联合：{ agent } 或 { error }，不是 Agent 本身。
       // 没会话 id 时**别再无参调用**：桌面版宿主会把 undefined 当会话名，报一串英文
       // `SessionQueryError: failed to observe session "undefined"`——
       // 现在 id 已落盘（见 SESSION_FILE），走到这里还是空就是真没会话可发，直接回人话让用户点一下交流框。
-      if (!targetSession) return FOLLOW_NO_SESSION
+      if (!targetSession) return FOLLOW_NO_SESSION()
       const resolved = await ctx.sessionController.resolveAgent(targetSession)
       if ('error' in resolved) {
         const raw = resolved.error?.message || 'session resolve failed'
         if (DEBUG_LOG) try { appendFileSync('E:/tmp/yache-follow.log', `${Date.now()} 解析失败 sid=${targetSession}：${raw}\n`) } catch {}
-        return FOLLOW_BAD_SESSION
+        return FOLLOW_BAD_SESSION()
       }
       // content 必须是 content block 数组；source.kind='user' 才会被会话事件流当作用户消息广播。
       resolved.agent.followup(createUserMessage({ content: [{ type: 'text', text: sent }], source: { kind: 'user' } }))
@@ -1805,7 +2037,7 @@ export function apply(ctx, config) {
       const raw = err?.message || String(err)
       if (DEBUG_LOG) try { appendFileSync('E:/tmp/yache-follow.log', `${Date.now()} 发送异常 sid=${targetSession || '-'}：${raw}\n`) } catch {}
       // 桌面版宿主的内部报错全是英文长串，直接进气泡等于把堆脸演给用户看。
-      return /session|resume|observe/i.test(raw) ? FOLLOW_BAD_SESSION : raw
+      return /session|resume|observe/i.test(raw) ? FOLLOW_BAD_SESSION() : raw
     }
   }
   const push = (e) => {
@@ -1850,7 +2082,7 @@ export function apply(ctx, config) {
     let markReady = null
     ttsReady = new Promise((res, rej) => {
       markReady = res
-      proc.once('error', (err) => rej(new Error('spawn 失败：' + (err?.message || err))))
+      proc.once('error', (err) => rej(new Error(th('tts.spawn-failed', { error: err?.message || err }))))
     })
     proc.stdout.setEncoding('utf8')
     proc.stdout.on('data', (c) => {
@@ -1906,7 +2138,7 @@ export function apply(ctx, config) {
     // READY 限时 20s（模型是懒加载，READY 本身很快；起不来多半是路径/环境坏了）。
     return Promise.race([
       ttsReady,
-      new Promise((_, rej) => setTimeout(() => rej(new Error('引擎 20 秒没就绪（看 /tts/status 的 log）')), 20000).unref?.()),
+      new Promise((_, rej) => setTimeout(() => rej(new Error(th('tts.not-ready'))), 20000).unref?.()),
     ])
   }
   function ttsEnsure(cfg) {
@@ -1924,11 +2156,12 @@ export function apply(ctx, config) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         ttsPending.delete(id)
-        reject(new Error('合成超时（180s）'))
+        reject(new Error(th('tts.speak.timeout')))
       }, 180000)
       timer.unref?.()
       ttsPending.set(id, { pcm: [], rate: 24000, resolve, reject, timer })
-      proc.stdin.write(JSON.stringify({ text, id, release }) + '\n')
+      // lang 捎给引擎当语言标：走回复念读语言闸门 speakLang()（worker 没收到时按文字检测——日文汉字全 CJK，不捎会被标成 Chinese 用中文嗓念）
+      proc.stdin.write(JSON.stringify({ text, id, release, lang: speakLang() }) + '\n')
     })
   }
   // 一次性试听/探针（--preview 模式：内存出 wav 不落盘，见 worker.py:1015）。克隆保存前的「能不能响」验证就走它。
@@ -1946,7 +2179,7 @@ export function apply(ctx, config) {
         try {
           proc.kill()
         } catch {}
-        reject(new Error('试听超时（240s）'))
+        reject(new Error(th('tts.preview.timeout')))
       }, 240000)
       timer.unref?.()
       proc.stdout.setEncoding('utf8')
@@ -1962,7 +2195,7 @@ export function apply(ctx, config) {
         if (settled) return
         settled = true
         clearTimeout(timer)
-        reject(new Error('spawn 失败：' + (err?.message || err)))
+        reject(new Error(th('tts.spawn-failed', { error: err?.message || err })))
       })
       proc.on('exit', () => {
         if (settled) return
@@ -1979,10 +2212,10 @@ export function apply(ctx, config) {
           }
         }
         if (j && j.ok && j.wav_b64) return resolve(Buffer.from(j.wav_b64, 'base64'))
-        const why = (j && j.error) || errTail.split('\n').filter((l) => l.includes('Error') || l.includes('错误')).pop() || '引擎没出音频'
+        const why = (j && j.error) || errTail.split('\n').filter((l) => l.includes('Error') || l.includes('错误')).pop() || th('tts.no-audio')
         reject(new Error(String(why).slice(0, 300)))
       })
-      proc.stdin.write(JSON.stringify({ text }) + '\n')
+      proc.stdin.write(JSON.stringify({ text, lang: speakLang() }) + '\n')
       proc.stdin.end()
     })
   }
@@ -1990,7 +2223,7 @@ export function apply(ctx, config) {
   // 内置音色名单（CustomVoice）：spawn worker --list-speakers，照 ttsPreviewWav 的路子。
   function ttsListSpeakers(cfg) {
     const p = ttsPaths(cfg)
-    if (!p.py || !existsSync(p.worker)) return Promise.resolve({ ok: false, error: '克隆引擎没装好' })
+    if (!p.py || !existsSync(p.worker)) return Promise.resolve({ ok: false, error: th('tts.engine-not-installed') })
     const spec = { kind: 'speaker', variant: 'customvoice', model_size: String(cfg?.ttsVoiceModelSize || '').trim() || null, quant: null, device: null }
     const env = ttsEngineEnv(cfg, p)
     env.VA_VOICE_JSON = JSON.stringify(spec)
@@ -2013,7 +2246,7 @@ export function apply(ctx, config) {
         try {
           child.kill('SIGKILL')
         } catch {}
-        finish({ ok: false, error: '读取内置音色超时（模型加载太慢或显存不够）' })
+        finish({ ok: false, error: th('tts.list-speakers-timeout') })
       }, 180000)
       child.stdout.on('data', (d) => {
         out += d
@@ -2026,7 +2259,7 @@ export function apply(ctx, config) {
       child.on('close', () => {
         clearTimeout(timer)
         const line = out.split('\n').map((s) => s.trim()).filter(Boolean).pop()
-        if (!line) return finish({ ok: false, error: '引擎没吐内置音色名单' })
+        if (!line) return finish({ ok: false, error: th('tts.list-speakers-empty') })
         try {
           const j = JSON.parse(line)
           finish(j && j.ok ? { ok: true, speakers: j.speakers || [] } : { ok: false, error: String(j?.error || '未知') })
@@ -2118,10 +2351,10 @@ export function apply(ctx, config) {
         // 取消不是错误：打个 cancelled 标记，让前端说「已取消」而不是「完成」。
         if (m === '__cancelled__') {
           job.cancelled = true
-          setupLog('已取消（.part 已保留，再点可续传）')
+          setupLog(th('tts.setup.log.cancelled'))
         } else {
           job.error = m.slice(0, 300)
-          setupLog('错误：' + m.slice(0, 200))
+          setupLog(th('tts.setup.log.error', { error: m.slice(0, 200) }))
         }
         job.doneAt = Date.now()
       })
@@ -2134,9 +2367,9 @@ export function apply(ctx, config) {
     const pyDir = join(p.home, 'python')
     if (!existsSync(join(pyDir, 'python.exe'))) {
       const zip = join(p.home, 'py-embed.zip')
-      setupLog('下载 python embeddable（官网 + 国内镜像逐个试）')
+      setupLog(th('tts.setup.log.py-embed'))
       await downloadFirst(PY_EMBED_URLS, zip, PY_EMBED_BYTES, prog, cancel, 15 * 60 * 1000, setupLog)
-      setupLog('解压')
+      setupLog(th('tts.setup.log.unzip'))
       mkdirSync(pyDir, { recursive: true }) // tar -C 不会自建目标目录，先建好否则 chdir 失败退出码 1
       await runTool('tar', ['-xf', zip, '-C', pyDir], p.home, 120000)
       try {
@@ -2151,30 +2384,30 @@ export function apply(ctx, config) {
     const py = join(pyDir, 'python.exe')
     if (!existsSync(join(pyDir, 'Scripts', 'pip.exe'))) {
       const gp = join(p.home, 'get-pip.py')
-      setupLog('下载 get-pip.py（官网 + GitHub 国内代理，新版支持 3.12）')
+      setupLog(th('tts.setup.log.get-pip'))
       await downloadFirst(GET_PIP_URLS, gp, GET_PIP_BYTES, prog, cancel, 120000, setupLog)
-      setupLog('安装 pip')
+      setupLog(th('tts.setup.log.pip-install'))
       await runTool(py, [gp, '--no-warn-script-location'], pyDir, 300000)
       try {
         unlinkSync(gp)
       } catch {}
     }
-    setupLog('pip install ' + PIP_PACKAGES.join(' ') + '（清华源）')
+    setupLog(th('tts.setup.log.pip-packages', { pkgs: PIP_PACKAGES.join(' ') }))
     try {
       await runTool(py, ['-m', 'pip', 'install', '--no-warn-script-location', '-i', PIP_INDEX, ...PIP_PACKAGES], pyDir, 15 * 60 * 1000)
     } catch (e) {
-      setupLog('清华源装失败，退默认源重试：' + (e?.message || e))
+      setupLog(th('tts.setup.log.pip-fallback', { error: e?.message || e }))
       await runTool(py, ['-m', 'pip', 'install', '--no-warn-script-location', ...PIP_PACKAGES], pyDir, 15 * 60 * 1000)
     }
-    setupLog('验证依赖能否 import（numpy / soundfile）')
+    setupLog(th('tts.setup.log.verify-import'))
     await runTool(py, ['-c', 'import numpy, soundfile'], pyDir, 120000)
-    setupLog('python 环境就绪：' + pyDir)
+    setupLog(th('tts.setup.log.python-ready', { dir: pyDir }))
   }
   // 下模型：HF 官网优先、镜像备胎；.part 续传；总进度按目录表 mb 估。
   async function setupModel(combo, quant, prog, cancel, baseDir) {
     const p = ttsPaths(config)
     const files = comboFiles(combo, quant)
-    if (!files) throw new Error('不认识的模型规格：' + combo + ' ' + quant)
+    if (!files) throw new Error(th('settings.tts.job-bad-combo', { combo: combo + ' ' + quant }))
     const mdir = join(baseDir || p.base, 'models')
     mkdirSync(mdir, { recursive: true })
     const cat = MODEL_CATALOG.find((m) => m.combo === combo && m.quant === String(quant).toLowerCase())
@@ -2189,7 +2422,7 @@ export function apply(ctx, config) {
       let lastErr = null
       for (const ep of HF_ENDPOINTS) {
         try {
-          setupLog('下载 ' + f + '（' + ep.replace(/^https?:\/\//, '') + '）')
+          setupLog(th('tts.setup.log.model-download', { file: f, endpoint: ep.replace(/^https?:\/\//, '') }))
           acc += await httpDownload(ep + '/' + HF_REPO + '/resolve/main/' + f, dest, (d) => prog(acc + d, totalBytes), cancel, 0)
           lastErr = null
           break
@@ -2203,27 +2436,27 @@ export function apply(ctx, config) {
       if (lastErr) throw lastErr
     }
     const missing = files.filter((f) => !existsSync(join(mdir, f)))
-    if (missing.length) throw new Error('模型文件没下全，缺：' + missing.join(' , '))
+    if (missing.length) throw new Error(th('tts.setup.log.model-missing', { files: missing.join(' , ') }))
     prog(totalBytes, totalBytes)
-    setupLog('模型就绪：' + mdir)
+    setupLog(th('tts.setup.log.model-ready', { dir: mdir }))
   }
   // GPU 加速包：GitHub release 资产，SHA256 源码钉死校验，解压自动找 dll 落点。
   async function setupGpu(prog, cancel) {
     const p = ttsPaths(config)
     mkdirSync(p.home, { recursive: true })
     const zip = join(p.home, GPU_ASSET)
-    setupLog('下载 GPU 加速包（GitHub release + 国内代理，约 ' + Math.round(GPU_BYTES / 1048576) + 'MB）')
+    setupLog(th('tts.setup.log.gpu-download', { mb: Math.round(GPU_BYTES / 1048576) }))
     const ghDirect = 'https://github.com/' + GPU_REPO + '/releases/download/' + GPU_TAG + '/' + GPU_ASSET
     await downloadFirst(GH_PROXIES.map((x) => x + ghDirect).concat([ghDirect]), zip, GPU_BYTES, prog, cancel, 0, setupLog)
-    setupLog('校验 SHA256（大文件，稍等）')
+    setupLog(th('tts.setup.log.gpu-sha'))
     const sum = await sha256File(zip)
     if (sum !== GPU_SHA256) {
       try {
         unlinkSync(zip)
       } catch {}
-      throw new Error('SHA256 不符（文件坏了，已删，重下）：' + sum.slice(0, 16) + '…')
+      throw new Error(th('tts.setup.log.gpu-sha-bad', { sum: sum.slice(0, 16) + '…' }))
     }
-    setupLog('解压')
+    setupLog(th('tts.setup.log.unzip'))
     const tmp = join(p.home, 'yache-cuda-tmp')
     rmSync(tmp, { recursive: true, force: true })
     mkdirSync(tmp, { recursive: true })
@@ -2247,18 +2480,18 @@ export function apply(ctx, config) {
       unlinkSync(zip)
     } catch {}
     if (!['qwen.dll', 'ggml-cuda.dll', 'cublas64_12.dll'].every((f) => existsSync(join(p.cudaDir, f)))) {
-      throw new Error('解压后三件套不齐（' + p.cudaDir + '），请反馈')
+      throw new Error(th('tts.setup.log.gpu-incomplete', { dir: p.cudaDir }))
     }
-    setupLog('GPU 加速包就绪：' + p.cudaDir)
+    setupLog(th('tts.setup.log.gpu-ready', { dir: p.cudaDir }))
   }
   // 导入 Hermes：音色库 + 参考音频 + 引擎目录指针搬进插件数据目录（复制不挪用，Hermes 坏了不心疼）。
   async function setupImport(prog, cancel) {
     const p = ttsPaths(config)
     const hh = hermesHome()
-    if (!hh) throw new Error('没找到 Hermes（%LOCALAPPDATA%\\hermes）')
+    if (!hh) throw new Error(th('tts.setup.log.hermes-missing'))
     const hReg = readJsonSafe(join(hh, 'voices', 'registry.json'))
     const names = Object.keys(hReg?.voices || {})
-    if (!names.length) throw new Error('Hermes 音色库是空的')
+    if (!names.length) throw new Error(th('tts.setup.log.hermes-empty'))
     const hData = readJsonSafe(join(hh, 'yache-voice.json')) || {}
     mkdirSync(join(p.home, 'voices'), { recursive: true })
     const reg = { default: hReg.default && hReg.voices[hReg.default] ? hReg.default : names[0], voices: {} }
@@ -2284,7 +2517,7 @@ export function apply(ctx, config) {
     }
     writeJsonSafe(p.dataFile, data)
     prog(names.length + 1, names.length + 1)
-    setupLog('导入 ' + names.length + ' 个音色；引擎目录 ' + (data.tts_base_dir || '(没找到现成模型，去下模型)'))
+    setupLog(th('tts.setup.log.import-voices', { n: names.length, dir: data.tts_base_dir || '(没找到现成模型，去下模型)' }))
   }
   function setupEngines() {
     const p = ttsPaths(config)
@@ -2358,11 +2591,11 @@ export function apply(ctx, config) {
         const elog = (m) => { try { if (DEBUG_LOG) appendFileSync(DESKTOP_LOG, `${new Date().toISOString()} [electron] ${m}\n`) } catch {} }
         ensureElectron(elog).then((got) => { if (got) { try { deskStart() } catch {} } })
       }
-      return { ok: false, downloading: electronState.phase === 'downloading', error: electronState.phase === 'error' ? 'Electron 自动下载失败：' + electronState.error : '首次使用：正在自动下载 Electron 运行时（约 138MB），下完会自动打开小窗…' }
+      return { ok: false, downloading: electronState.phase === 'downloading', error: electronState.phase === 'error' ? th('desktop.electron-download-failed', { error: electronState.error }) : th('desktop.electron-downloading') }
     }
-    if (!existsSync(DESKTOP_MAIN)) return { ok: false, error: '缺 ' + DESKTOP_MAIN }
+    if (!existsSync(DESKTOP_MAIN)) return { ok: false, error: th('desktop.main-missing', { file: DESKTOP_MAIN }) }
     const base = deskOrigin()
-    if (!base) return { ok: false, error: 'webServer 端口还没就绪，稍等一下再开' }
+    if (!base) return { ok: false, error: th('desktop.port-not-ready') }
     const env = { ...process.env }
     // 必须删干净：留着 ELECTRON_RUN_AS_NODE，Electron 会变纯 Node，内置 electron 模块都不注册（dsh-pet 同款坑）。
     delete env.ELECTRON_RUN_AS_NODE
@@ -2390,7 +2623,7 @@ export function apply(ctx, config) {
       deskChild = child
       deskErr = ''
       child.on('exit', (code, signal) => {
-        deskErr = `小窗进程退出 code=${code} signal=${signal || '-'}`
+        deskErr = th('desktop.exited', { code, signal: signal || '-' })
         if (deskChild === child) deskChild = null
         try {
           if (DEBUG_LOG) appendFileSync(DESKTOP_LOG, `${new Date().toISOString()} ${deskErr}\n`)
@@ -2399,7 +2632,7 @@ export function apply(ctx, config) {
         }
       })
       child.on('error', (e) => {
-        deskErr = '起进程失败：' + (e?.message || e)
+        deskErr = th('desktop.spawn-failed', { error: e?.message || e })
         if (deskChild === child) deskChild = null
       })
       return { ok: true, pid: child.pid, base: base + PREFIX, exe }
@@ -2496,11 +2729,34 @@ export function apply(ctx, config) {
               res.writeHead(204)
               return res.end()
             }
+            // i18n：八语字典分发。?lang= 走白名单校验，缺省/非法回落 uiLang。
+            if (rest === 'i18n') {
+              const q = url.searchParams.get('lang') || ''
+              const lang = I18N_LANGS.includes(q) ? q : uiLang
+              const f = join(I18N_DIR, lang + '.json')
+              return existsSync(f) ? sendFile(res, f, 'application/json; charset=utf-8', req) : (res.writeHead(404), res.end())
+            }
+            // locale：client/小窗推当前界面语言 → 内存 + 落盘（小窗冷启动用）。只认白名单值。
+            if (rest === 'locale' && req.method === 'POST') {
+              try {
+                const body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+                const lang = String(body.lang || '').trim()
+                if (I18N_LANGS.includes(lang)) {
+                  uiLang = lang
+                  mkdirSync(join(DSH_HOME, 'yache-pet'), { recursive: true })
+                  writeFileSync(LOCALE_FILE, lang, 'utf8')
+                }
+              } catch {}
+              res.writeHead(204)
+              return res.end()
+            }
             if (rest === 'config') {
               // client 每几秒轮询这里：顺手把静默段回调的内存态跟当前开关对齐（幂等，覆盖配置漂移）
               silentOn = cfgNow(config?.silentMode, false) === true
               // client 读不到的那半：把设置页里 client 需要的子集透出去（host 改动需重启 DSH 生效）。
               return sendJson(res, {
+                // 界面语言：POST /locale 推来的最后值，client/小窗冷启动读它。
+                lang: uiLang,
                 petScale: config?.petScale ?? 0.4,
                 windowPosition: config?.windowPosition || 'bottom-right',
                 micEnabled: config?.micEnabled !== false,
@@ -2524,6 +2780,8 @@ export function apply(ctx, config) {
                 ttsEnabled: config?.ttsEnabled !== false,
                 silentMode: config?.silentMode === true,
                 ttsCloneEnabled: config?.ttsCloneEnabled !== false,
+                // 回复念读语言（m03543）：网页设置页下拉与桌宠菜单 ✓ 都读这个真值回显。
+                ttsReplyLang: cfgNow(config?.ttsReplyLang, 'auto'),
                 // 合成卡面板要拿这些真值回显（ 实测：白名单漏了 ttsQuant/ttsDevice，
                 // 面板重开时量化下拉跳回「智能」，可引擎其实一直在跑 Q8_0 —— 显示骗人）。
                 ttsQuant: cfgNow(config?.ttsQuant, 'auto'),
@@ -2613,7 +2871,7 @@ export function apply(ctx, config) {
                 source: p.source,
                 text: p.text,
                 chars: p.text.length,
-                userName: (config && config.personaUserName) || '主人',
+                userName: (config && config.personaUserName) || th('common.fallback-username'),
                 replyMode: String((config && config.replyPersonaMode) || 'speak'),
                 system: {
                   file: SYSTEM_PERSONA_FILE,
@@ -2679,7 +2937,7 @@ export function apply(ctx, config) {
               const name = saveUserImage(slot, raw)
               if (!name) {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '认不出的图片格式（只收 png/jpg/gif/webp，≤16MB）或 slot 不对' }))
+                return res.end(JSON.stringify({ error: th('settings.image.bad-format') }))
               }
               return sendJson(res, { ok: true, file: name, bytes: raw.length })
             }
@@ -2704,7 +2962,7 @@ export function apply(ctx, config) {
               // 设置页的「立即查」带 quiet=1：就地刷新面板数字即可，别弹气泡念读打扰（m00826 定案）。
               balanceCache = { at: 0, text: '' }
               const t = await balanceFacts()
-              const text = t || '没拿到 DeepSeek 余额——没配 DEEPSEEK_API_KEY，或者这会儿接口不通'
+              const text = t || th('settings.balance.no-facts')
               if (url.searchParams.get('quiet') !== '1') push({ type: 'proactive', text })
               return sendJson(res, { ok: !!t, text })
             }
@@ -2778,7 +3036,7 @@ export function apply(ctx, config) {
                 const cmp = latest && latest !== cur
                 sendJson(res, { current: cur, latest: latest || null, notes: j?.notes || '', url: String(j?.url || ''), hasUpdate: cmp, checkedAt: Date.now() })
               } catch {
-                sendJson(res, { current: cur, latest: null, notes: '', hasUpdate: false, note: '更新源还没发布（GitHub 仓库放 version.json 后即可检查）', checkedAt: Date.now() })
+                sendJson(res, { current: cur, latest: null, notes: '', hasUpdate: false, note: th('settings.about.upd-note-unpublished'), checkedAt: Date.now() })
               }
               return
             }
@@ -2794,7 +3052,7 @@ export function apply(ctx, config) {
               const stt = getStt()
               if (!stt) {
                 res.writeHead(503, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: STT_OFF }))
+                return res.end(JSON.stringify({ error: STT_OFF() }))
               }
               try {
                 const spec = stt.resolve({ audio: new Uint8Array(body) })
@@ -2818,7 +3076,7 @@ export function apply(ctx, config) {
                 const wk = wakeWordNow ? matchWake(text, wakeWordNow, config?.wakeWordVariants) : null
                 if (wk) {
                   if (wk.command) text = wk.command
-                  else text = '（主人只喊了唤醒词没跟话：请只回一句简短应答，表示你在听，别做别的）'
+                  else text = '（主人只喊了唤醒词没跟话：请只回一句简短应答，表示你在听，别做别的）' + (speakLang() === 'zh' ? '' : ' ' + langRule('general'))
                   wakeHandled = true
                 }
               }
@@ -2864,7 +3122,7 @@ export function apply(ctx, config) {
               const stt = getStt()
               if (!stt) {
                 res.writeHead(503, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: STT_OFF }))
+                return res.end(JSON.stringify({ error: STT_OFF() }))
               }
               try {
                 const spec = stt.resolve({ audio: new Uint8Array(body) })
@@ -2896,7 +3154,7 @@ export function apply(ctx, config) {
                 // 打断标记：她念读中被唤醒词抢下——消息流里带一行打断说明，
                 // 模型也看得见，答话会对上「刚被打断」这个现场。
                 const interrupted = url.searchParams.get('interrupted') === '1'
-                const note = interrupted ? '（说明：你刚才正在念读，被主人这句话打断，答话时先自然认一句被打断。）' : ''
+                const note = interrupted ? '（说明：你刚才正在念读，被主人这句话打断，答话时先自然认一句被打断。）' + (speakLang() === 'zh' ? '' : ' ' + langRule('general')) : ''
                 followError = await sendFollowup(targetSession, wrapVoice(note + hit.command, config))
                 sent = !followError
               }
@@ -2944,18 +3202,18 @@ export function apply(ctx, config) {
               }
               const ready = phase === 'ready' || phase === 'standby'
               const ok = ready || fileOk // DSH 说就绪、或模型文件确实在，都算装好
-              return sendJson(res, { ok, service: true, phase, providerId, completedBytes, totalBytes, resource, message, missing: ok ? '' : 'SenseVoice 转写模型还没下载（下面一键装，走 DSH 官方源）' })
+              return sendJson(res, { ok, service: true, phase, providerId, completedBytes, totalBytes, resource, message, missing: ok ? '' : th('settings.stt.status-missing') })
             }
             if (rest === 'stt/install' && req.method === 'POST') {
               // 一键装官方 SenseVoice 转写模型：调 DSH 自带 prepare()，DSH 自己下载+校验，
               // client 轮 /stt/status 看 phase 进度；装好 phase 变 ready。DSH 转写只有 CPU（无 GPU 选项）。
               // 服务没挂载时没什么可装：prepare() 是 DSH 转写服务的方法，得先让它挂上（面板这时给的是「去开语音输入」）。
               const stt = getStt()
-              if (!stt) return sendJson(res, { ok: false, error: STT_OFF })
+              if (!stt) return sendJson(res, { ok: false, error: STT_OFF() })
               try {
                 const snap = stt.snapshot()
                 const pv = (snap.providers || []).find((v) => v.id === 'sensevoice-local') || (snap.providers || []).find((v) => v.location === 'host-local') || (snap.providers || [])[0]
-                if (!pv) return sendJson(res, { ok: false, error: '没找到 SenseVoice 转写 Provider' })
+                if (!pv) return sendJson(res, { ok: false, error: th('settings.stt.install-no-provider') })
                 stt.prepare(pv.id)
                 return sendJson(res, { ok: true, providerId: String(pv.id) })
               } catch (err) {
@@ -2984,12 +3242,12 @@ export function apply(ctx, config) {
                 rmSync(tmp, { recursive: true, force: true })
                 mkdirSync(tmp, { recursive: true })
                 await runTool('tar', ['-xf', tgz, '-C', tmp], HERE, 120000)
-                if (!existsSync(join(tmp, 'package'))) throw new Error('解压后没找到 package 目录')
+                if (!existsSync(join(tmp, 'package'))) throw new Error(th('settings.pinyin.install-no-package'))
                 rmSync(dest, { recursive: true, force: true })
                 renameSync(join(tmp, 'package'), dest)
                 rmSync(tmp, { recursive: true, force: true })
                 unlinkSync(tgz)
-                if (!existsSync(join(dest, 'package.json'))) throw new Error('装完没找到 package.json')
+                if (!existsSync(join(dest, 'package.json'))) throw new Error(th('settings.pinyin.install-no-json'))
                 const loaded = await loadPinyin()
                 return sendJson(res, { ok: true, already: false, loaded })
               } catch (err) {
@@ -3063,7 +3321,7 @@ export function apply(ctx, config) {
               }
               if (spec.ref_audio && !existsSync(spec.ref_audio)) {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '参考音频不存在：' + spec.ref_audio }))
+                return res.end(JSON.stringify({ error: th('settings.tts.ref-audio-missing', { path: spec.ref_audio }) }))
               }
               try {
                 const wav = await ttsPreviewWav(spec, text, config)
@@ -3090,15 +3348,15 @@ export function apply(ctx, config) {
               const refText = String(body.refText || '').trim()
               if (!name || name.length > TTS_NAME_MAX || /[<>:"/\\|?*]/.test(name)) {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '音色名要 1~' + TTS_NAME_MAX + ' 个字符，不能含 <>:"/\\|?* 这些字符' }))
+                return res.end(JSON.stringify({ error: th('settings.tts.name-invalid', { max: TTS_NAME_MAX }) }))
               }
               if (!refAudio || !existsSync(refAudio)) {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '参考音频不存在：' + (refAudio || '没填') }))
+                return res.end(JSON.stringify({ error: th(refAudio ? 'settings.tts.ref-audio-missing' : 'settings.tts.ref-audio-missing-empty', { path: refAudio }) }))
               }
               if (!refText) {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '参考文本不能空（引擎要照着对台词）' }))
+                return res.end(JSON.stringify({ error: th('settings.tts.ref-text-missing') }))
               }
               const p = ttsPaths(config)
               const q = String(body.quant || config?.ttsQuant || '').trim().toLowerCase()
@@ -3116,7 +3374,7 @@ export function apply(ctx, config) {
                 await ttsPreviewWav(spec, TTS_PREVIEW_TEXT(config), config)
               } catch (err) {
                 res.writeHead(502, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '引擎验证没过：' + String(err?.message || err).slice(0, 300) }))
+                return res.end(JSON.stringify({ error: th('settings.tts.verify-failed', { error: String(err?.message || err).slice(0, 300) }) }))
               }
               const now = new Date()
               const stamp = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0') + 'T' + String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0') + ':' + String(now.getSeconds()).padStart(2, '0')
@@ -3141,18 +3399,18 @@ export function apply(ctx, config) {
               const blob = String(body.wavB64 || '').trim()
               if (!blob) {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '缺音频数据' }))
+                return res.end(JSON.stringify({ error: th('settings.tts.export-no-audio') }))
               }
               let buf
               try {
                 buf = Buffer.from(blob, 'base64')
               } catch {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '音频数据已损坏，请重新试听' }))
+                return res.end(JSON.stringify({ error: th('settings.tts.export-corrupt') }))
               }
               if (buf.length < 1024 || buf.length > 20 * 1024 * 1024) {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '试听音频过小或过大，请重新试听后再导出' }))
+                return res.end(JSON.stringify({ error: th('settings.tts.export-size') }))
               }
               const p = ttsPaths(config)
               let dest = String(body.path || '').trim()
@@ -3160,7 +3418,7 @@ export function apply(ctx, config) {
                 const parent = dest.replace(/[\\/][^\\/]*$/, '')
                 if (parent && !existsSync(parent)) {
                   res.writeHead(400, { 'content-type': 'application/json' })
-                  return res.end(JSON.stringify({ error: '保存位置的文件夹不存在：' + parent }))
+                  return res.end(JSON.stringify({ error: th('settings.tts.export-dir-missing', { dir: parent }) }))
                 }
                 if (!/\.wav$/i.test(dest)) dest += '.wav'
               } else {
@@ -3177,7 +3435,7 @@ export function apply(ctx, config) {
                 writeFileSync(dest, buf)
               } catch (err) {
                 res.writeHead(500, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '写入文件失败：' + (err?.message || err) }))
+                return res.end(JSON.stringify({ error: th('settings.tts.export-write-failed', { error: err?.message || err }) }))
               }
               return sendJson(res, { ok: true, path: dest })
             }
@@ -3193,28 +3451,28 @@ export function apply(ctx, config) {
               const path = String(body.path || '').trim()
               if (!path || !existsSync(path)) {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '参考音频不存在：' + (path || '没填') }))
+                return res.end(JSON.stringify({ error: th(path ? 'settings.tts.ref-audio-missing' : 'settings.tts.ref-audio-missing-empty', { path }) }))
               }
               let buf
               try {
                 buf = readFileSync(path)
               } catch (err) {
                 res.writeHead(500, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '读文件失败：' + (err?.message || err) }))
+                return res.end(JSON.stringify({ error: th('settings.tts.ref-read-failed', { error: err?.message || err }) }))
               }
               try {
                 const mono = toCanonical16kMono(buf)
                 const stt = getStt()
                 if (!stt) {
                   res.writeHead(503, { 'content-type': 'application/json' })
-                  return res.end(JSON.stringify({ error: STT_OFF }))
+                  return res.end(JSON.stringify({ error: STT_OFF() }))
                 }
                 const spec = stt.resolve({ audio: new Uint8Array(mono) })
                 const t = await stt.transcribe(spec, new AbortController().signal)
                 return sendJson(res, { text: (t?.text || '').trim() })
               } catch (err) {
                 res.writeHead(502, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '转写失败：' + String(err?.message || err).slice(0, 300) }))
+                return res.end(JSON.stringify({ error: th('settings.tts.ref-transcribe-failed', { error: String(err?.message || err).slice(0, 300) }) }))
               }
             }
             if (rest === 'tts/voice-delete' && req.method === 'POST') {
@@ -3228,7 +3486,7 @@ export function apply(ctx, config) {
               const name = String(body.name || '').trim()
               if (!name) {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '没写音色名' }))
+                return res.end(JSON.stringify({ error: th('settings.tts.voice-delete-no-name') }))
               }
               const p = ttsPaths(config)
               const newDefault = ttsVoiceRemove(name, p)
@@ -3323,25 +3581,25 @@ export function apply(ctx, config) {
               }
               const kind = String(body.kind || '')
               let started
-              if (kind === 'python') started = setupStart(kind, '安装 python 环境', (prog, cancel) => setupPython(prog, cancel))
+              if (kind === 'python') started = setupStart(kind, th('settings.tts.job-python'), (prog, cancel) => setupPython(prog, cancel))
               else if (kind === 'model') {
                 const combo = String(body.combo || '')
                 const quant = String(body.quant || '')
                 if (!comboFiles(combo, quant)) {
                   res.writeHead(400, { 'content-type': 'application/json' })
-                  return res.end(JSON.stringify({ error: '不认识的模型规格：' + combo + ' ' + quant }))
+                  return res.end(JSON.stringify({ error: th('settings.tts.job-bad-combo', { combo: combo + ' ' + quant }) }))
                 }
                 const mdir = String(body.dir || '').trim()
-                started = setupStart(kind, '下载模型 ' + combo + ' ' + quant, (prog, cancel) => setupModel(combo, quant, prog, cancel, mdir || undefined))
-              } else if (kind === 'gpu') started = setupStart(kind, '下载 GPU 加速包', (prog, cancel) => setupGpu(prog, cancel))
-              else if (kind === 'import') started = setupStart(kind, '导入 Hermes 音色/引擎', (prog, cancel) => setupImport(prog, cancel))
+                started = setupStart(kind, th('settings.tts.job-model', { combo, quant }), (prog, cancel) => setupModel(combo, quant, prog, cancel, mdir || undefined))
+              } else if (kind === 'gpu') started = setupStart(kind, th('settings.tts.job-gpu'), (prog, cancel) => setupGpu(prog, cancel))
+              else if (kind === 'import') started = setupStart(kind, th('settings.tts.job-import'), (prog, cancel) => setupImport(prog, cancel))
               else {
                 res.writeHead(400, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '不认识的下载任务：' + kind }))
+                return res.end(JSON.stringify({ error: th('settings.tts.job-unknown-kind', { kind }) }))
               }
               if (!started) {
                 res.writeHead(409, { 'content-type': 'application/json' })
-                return res.end(JSON.stringify({ error: '已经有一个下载在跑（先取消或等它完）' }))
+                return res.end(JSON.stringify({ error: th('settings.tts.job-busy') }))
               }
               return sendJson(res, { ok: true })
             }
@@ -3473,11 +3731,11 @@ export function apply(ctx, config) {
           push({ type: 'reply', text: out, spoken: out })
         } else {
           // speak：不推中间态——人设话出来才一起出（气泡 = 念读 = 同一份文本，逐字同步天然成立）。
-          // 长回复转述最长要等 20 秒，而活动标题在 turn/end 已置空 → 会空场，所以先挂一句「整理中」顶着；
+          // 长回复转述最长要等 40 秒，而活动标题在 turn/end 已置空 → 会空场，所以先挂一句「整理中」顶着；
           // 出结果（成功或退原文）时清空，赋值与 push 在同一个回调里，/state 快照不会自相矛盾。
           // 老配置里可能还存着 'persona'（第三档：气泡不打字只念人设话）—— 判定它必须改写
           // 官方会话日志（会话日志是唯一真相，不能破坏）所以砍掉；存着老值的就按 speak 走，不会哑。
-          currentActivity = '我正在把主人的话整理成汇报…'
+          currentActivity = th('activity.paraphrasing')
           paraphraseReply(ctx, out, config, lastActiveSessionId)
             .then((said) => {
               currentActivity = null

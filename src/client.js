@@ -381,6 +381,47 @@ window.__ModuleLoader__.load({
     // 5 秒巡检（与小窗 pet.js 的 /config 轮询同周期同路）：开关从**另一边**改时网页才跟得上——
     // 小窗菜单里关掉「独立桌面窗口」，host 收窗重启插件，这边不轮询 CFG 就永远停在 true，网页那只再也不出（m00659 反馈的互斥反向盲区）。
     setInterval(() => void loadCfg(), 5000)
+    // —— i18n 八语（主人 m01747 定案方案 B）——
+    // 字典从 host GET /i18n?lang= 拉（扁平 key→字符串），t() 缺键回落 zh 再回落键名本身。
+    // 语言源 = DSH 官方 locale 服务（ctx.locale.getLocale().active，主人在 DSH 设置里选的那个）；
+    // 服务缺失才回落浏览器 navigator.language（m02943 事故：只认浏览器 → DSH 设了英文面板还是中文）。
+    // 启动时 POST /locale 推给 host 落盘，独立小窗 pet.js 读 /config.lang 跟着走。
+    const I18N_LANGS = ['zh', 'en', 'ja', 'es', 'fr', 'de', 'ru', 'pt']
+    const I18N = { zh: {} }
+    let LANG = 'zh'
+    function t(key, vars) {
+      const s = (I18N[LANG] && I18N[LANG][key]) ?? I18N.zh[key] ?? key
+      return vars ? String(s).replace(/\{(\w+)\}/g, (m2, k) => (k in vars ? String(vars[k]) : m2)) : String(s)
+    }
+    // apply(ctx) 时捕获；官方 locale 服务是 optional（ctx.get('locale') 要判空）。
+    let PLUGIN_CTX = null
+    function officialLang() {
+      try {
+        const loc = PLUGIN_CTX && PLUGIN_CTX.get && PLUGIN_CTX.get('locale')
+        const snap = loc && loc.getLocale && loc.getLocale()
+        const base = String((snap && snap.active) || '').toLowerCase().split('-')[0]
+        return I18N_LANGS.includes(base) ? base : null
+      } catch { return null }
+    }
+    function navLang() {
+      const base = String(navigator.language || 'zh').toLowerCase().split('-')[0]
+      return I18N_LANGS.includes(base) ? base : 'zh'
+    }
+    async function loadI18n(explicit) {
+      try {
+        const lang = explicit || officialLang() || navLang()
+        const r = await fetch(PREFIX + '/i18n?lang=' + lang, { cache: 'no-store' })
+        if (r.ok) I18N[lang] = await r.json()
+        const rz = await fetch(PREFIX + '/i18n?lang=zh', { cache: 'no-store' })
+        if (rz.ok) I18N.zh = await rz.json()
+        LANG = lang
+        // 推给 host 落盘（小窗冷启动读 /config.lang）；推失败不拦路，下次启动再推。
+        fetch(PREFIX + '/locale', { method: 'POST', body: JSON.stringify({ lang }), cache: 'no-store' }).catch(() => {})
+        // 字典迟到（首帧已用 zh 键画过）→ 借 cfg 广播通道让订阅组件重画一次。
+        for (const cb of cfgListeners) cb({ ...CFG })
+      } catch {}
+    }
+    void loadI18n()
     // 乐观本地更新：右键菜单改完一个字段先当场写进 CFG 并广播（Pet/useConfig 立刻重渲染），
     // 再异步 PUT 落盘。desktopWindowEnabled 这类非 volatile 字段 host 会重启插件，
     // 期间 GET /config 可能失败；不乐观更新的话网页这只「独立窗口」开关切过去后不会马上收（互斥失效）。
@@ -638,7 +679,7 @@ window.__ModuleLoader__.load({
             fontSize: 'var(--dsh-content-font-size-secondary, 13px)',
             lineHeight: 'calc(20px + var(--dsh-content-font-delta-secondary, 0px))',
           },
-        }, '（' + name + '正在组织语言，正文马上来…）')
+        }, t('reveal.placeholder', { name }))
       }
       if (!d.text) return null
       return h(
@@ -657,7 +698,7 @@ window.__ModuleLoader__.load({
           },
         },
         ...revealMarkdown(d.text),
-        d.interrupted === true ? h('div', { style: { opacity: 0.6, marginTop: 4, fontSize: 'var(--dsw-font-markdown-small-font-size, 12px)', lineHeight: '20px' } }, '（这轮被打断，上面是她已说完的部分）') : null,
+        d.interrupted === true ? h('div', { style: { opacity: 0.6, marginTop: 4, fontSize: 'var(--dsw-font-markdown-small-font-size, 12px)', lineHeight: '20px' } }, t('reveal.interrupted')) : null,
       )
     }
     function mountReveal(ctx) {
@@ -702,15 +743,15 @@ window.__ModuleLoader__.load({
     }
     // 大小只有一条真值：全局配置 petScale（设置页滑块与右键菜单「大小」都写它），不再另存 localStorage 存档。
     const SIZES = [
-      ['极小', 0.25],
-      ['小', 0.4],
-      ['中', 0.6],
-      ['大', 0.9],
+      ['xs', 0.25],
+      ['sm', 0.4],
+      ['md', 0.6],
+      ['lg', 0.9],
     ]
     // 对话模式两档：与设置页、与小窗那只同一个 wakeMode 字段。
     const MODES = [
-      ['once', '说完即关'],
-      ['chat', '停止词才关'],
+      ['once', 'menu.mode.once'],
+      ['chat', 'menu.mode.chat'],
     ]
 
     // AudioBuffer（已重采样到 16k）→ 单声道 16bit PCM WAV 字节（SenseVoice 要 WAV bytes）。
@@ -825,27 +866,27 @@ window.__ModuleLoader__.load({
       let second = null
       if (sub === 'pet' || sub.indexOf('pet.') === 0) {
         second = [
-          drill('pet.size', '大小'),
-          drill('pet.activity', '干活时系统提示'),
-          tog('显示气泡', 'bubbleEnabled'),
-          tog('独立桌面窗口', 'desktopWindowEnabled'),
+          drill('pet.size', t('menu.pet.size')),
+          drill('pet.activity', t('menu.pet.activity')),
+          tog(t('menu.pet.bubble'), 'bubbleEnabled'),
+          tog(t('menu.pet.window'), 'desktopWindowEnabled'),
         ]
       } else if (sub === 'voice' || sub.indexOf('voice.') === 0) {
         second = [
-          item(props.muted ? '取消静音' : '静音', props.onMute, false),
-          tog('唤醒词', 'wakeWordEnabled'),
-          item('静默执行', () => props.onToggle('silentMode'), CFG.silentMode === true),
-          CFG.silentMode === true ? dis('念读回复（静默执行中）') : tog('念读回复', 'speakReplies'),
-          drill('voice.mode', '对话模式'),
+          item(props.muted ? t('menu.voice.unmute') : t('menu.voice.mute'), props.onMute, false),
+          tog(t('menu.voice.wake'), 'wakeWordEnabled'),
+          item(t('menu.voice.silent'), () => props.onToggle('silentMode'), CFG.silentMode === true),
+          CFG.silentMode === true ? dis(t('menu.voice.speak-silenced')) : tog(t('menu.voice.speak'), 'speakReplies'),
+          drill('voice.mode', t('menu.voice.mode')),
         ]
       } else if (sub === 'behavior' || sub.indexOf('behavior.') === 0) {
         second = [
-          tog('行为引擎', 'behaviorEngineEnabled'),
-          drill('behavior.level', '待机活跃度'),
-          tog('主动搭话', 'speakProactive'),
-          tog('碎碎念', 'llmLinesEnabled'),
+          tog(t('menu.behavior.engine'), 'behaviorEngineEnabled'),
+          drill('behavior.level', t('menu.behavior.level')),
+          tog(t('menu.behavior.proactive'), 'speakProactive'),
+          tog(t('menu.behavior.llm-lines'), 'llmLinesEnabled'),
         ]
-        if (props.actions && props.actions.length) second.push(drill('behavior.act', '做个动作'))
+        if (props.actions && props.actions.length) second.push(drill('behavior.act', t('menu.behavior.act')))
       } else if (sub === 'more' || sub.indexOf('more.') === 0) {
         // 余额类两项认在线模型钥匙（m00720）：本机从没配过钥匙 → 灰行不能点，避免点了没反应。
         const noKey = CFG.hasDeepseekKey === false
@@ -854,30 +895,30 @@ window.__ModuleLoader__.load({
           props.onClose()
         }
         second = [
-          tog('天气播报', 'weatherEnabled'),
-          noKey ? dis('余额播报（没配 API 钥匙）') : tog('余额播报', 'balanceEnabled'),
-          noKey ? dis('💰 查一次余额（没配 API 钥匙）') : item('💰 查一次余额', checkBalance, false),
-          tog('含子代理会话', 'includeSubagents'),
+          tog(t('menu.more.weather'), 'weatherEnabled'),
+          noKey ? dis(t('menu.more.balance-nokey')) : tog(t('menu.more.balance'), 'balanceEnabled'),
+          noKey ? dis(t('menu.more.check-nokey')) : item(t('menu.more.check'), checkBalance, false),
+          tog(t('menu.more.subagents'), 'includeSubagents'),
         ]
       }
 
       // —— 三级：多档选项清单（命中当前档的那行打勾）——
       const OPTIONS = {
-        'pet.size': () => SIZES.map(([label, s]) => item(label, () => props.onScale(s), props.scale === s)),
+        'pet.size': () => SIZES.map(([k, s]) => item(t('menu.size.' + k), () => props.onScale(s), props.scale === s)),
         'pet.activity': () => [
-          item('人设短句 + 省略号', () => props.onPick('activityStyle', 'persona'), String(CFG.activityStyle || 'persona') !== 'plain'),
-          item('官方同款（带详情）', () => props.onPick('activityStyle', 'plain'), String(CFG.activityStyle || '') === 'plain'),
+          item(t('menu.opt.activity-persona'), () => props.onPick('activityStyle', 'persona'), String(CFG.activityStyle || 'persona') !== 'plain'),
+          item(t('menu.opt.activity-plain'), () => props.onPick('activityStyle', 'plain'), String(CFG.activityStyle || '') === 'plain'),
         ],
         'voice.mode': () =>
-          MODES.map(([k, label]) => item(label, () => props.onPick('wakeMode', k), String(CFG.wakeMode || 'once') === k)),
+          MODES.map(([k, label]) => item(t(label), () => props.onPick('wakeMode', k), String(CFG.wakeMode || 'once') === k)),
         'behavior.level': () =>
           [
-            ['calm', '安静（45-90s）'],
-            ['normal', '标准（25-45s）'],
-            ['lively', '活泼（12-22s）'],
-            ['off', '关闭（只呼吸）'],
-          ].map(([k, label]) => item(label, () => props.onPick('activityLevel', k), String(CFG.activityLevel || 'normal') === k)),
-        'behavior.act': () => (props.actions || []).map((a) => item(a.label, () => props.onAct(a.id), false)),
+            ['calm', 'menu.level-option.calm'],
+            ['normal', 'menu.level-option.normal'],
+            ['lively', 'menu.level-option.lively'],
+            ['off', 'menu.level-option.off'],
+          ].map(([k, label]) => item(t(label), () => props.onPick('activityLevel', k), String(CFG.activityLevel || 'normal') === k)),
+        'behavior.act': () => (props.actions || []).map((a) => item(t('actions.menu.' + a.id), () => props.onAct(a.id), false)),
       }
       const third = OPTIONS[sub] ? OPTIONS[sub]() : null
 
@@ -888,17 +929,17 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: Object.assign({}, MENU_PANEL, { left: props.x, top: clampTop(props.y) }), onClick: (e) => e.stopPropagation() },
-          mod('pet', '🎨 桌宠设置'),
-          mod('voice', '🎤 语音'),
-          mod('behavior', '🎈 行为'),
-          mod('more', '🔧 扩展功能'),
+          mod('pet', t('menu.level.pet')),
+          mod('voice', t('menu.level.voice')),
+          mod('behavior', t('menu.level.behavior')),
+          mod('more', t('menu.level.more')),
           divider(),
-          item('⚙️ 设置…', () => {
+          item(t('menu.settings'), () => {
             openSettings()
             props.onClose()
           }, false),
           divider(),
-          item('🚪 退出桌宠', props.onQuit, false),
+          item(t('menu.quit'), props.onQuit, false),
         ),
         // 二级：贴一级右侧，顶边跟一级对齐（macOS 子菜单样式，省得逐行算 y）。
         second
@@ -971,7 +1012,7 @@ window.__ModuleLoader__.load({
           ref: svgRef,
           viewBox: '0 0 640 40',
           preserveAspectRatio: 'none',
-          'aria-label': '录音波形',
+          'aria-label': t('mic.aria-waveform'),
           style: { display: 'block', flex: 1, width: 0, height: 24, minWidth: 24, color: 'inherit' },
         },
         Array.from({ length: 80 }, (_, i) =>
@@ -1150,7 +1191,7 @@ window.__ModuleLoader__.load({
         raf = requestAnimationFrame(draw)
         return () => cancelAnimationFrame(raf)
       }, [style])
-      return h('canvas', { ref: cvRef, 'aria-label': '录音声纹', style: { display: 'block', flex: 1, width: 0, height: 24, minWidth: 24 } })
+      return h('canvas', { ref: cvRef, 'aria-label': t('mic.aria-wave'), style: { display: 'block', flex: 1, width: 0, height: 24, minWidth: 24 } })
     }
     // 声纹路由：official 走官方 SVG 柱状，其余走 canvas 科幻款。
     function SoundWave(props) {
@@ -1163,7 +1204,7 @@ window.__ModuleLoader__.load({
     // hook 数量随 expanded/sub 变化会炸 React #300（SettingsModal 踩过的同款坑）。
     // 面板 UI 组件（Row/Card/...）是 SettingsSection 的闭包，经 ui prop 传进来。
     // 模型变体三类的中文描述。
-    const VARIANT_DESC = { base: 'Base · 音色克隆（喂参考音频复刻）', customvoice: 'CustomVoice · 内置音色+方言（挑一个）', voicedesign: 'VoiceDesign · 描述造声（文字凭空造嗓，仅 1.7B）' }
+    const VARIANT_DESC = { base: t('settings.variant.base'), customvoice: t('settings.variant.customvoice'), voicedesign: t('settings.variant.voicedesign') }
     function ClonePanel(props) {
       const { Card, Row, Switch, Sel, Txt, Area, MiniBtn } = props.ui
       const st = props.st
@@ -1250,13 +1291,13 @@ window.__ModuleLoader__.load({
         setNote('')
         post('/tts-setup/start', Object.assign({ kind }, extra || {}))
           .then((r) => r.json())
-          .then((d) => setJob({ kind: d.kind || kind, label: d.label || kind, phase: '准备中…', pct: 0 }))
-          .catch((e) => setNote('启动失败：' + (e?.message || e)))
+          .then((d) => setJob({ kind: d.kind || kind, label: d.label || kind, phase: t('settings.clone.job-phase-preparing'), pct: 0 }))
+          .catch((e) => setNote(t('settings.clone.note-start-failed', { error: e?.message || e })))
       }
       const cancelJob = () => {
         post('/tts-setup/cancel', {})
-          .then(() => setNote('已请求取消…'))
-          .catch(() => setNote('取消失败'))
+          .then(() => setNote(t('settings.clone.note-cancel-requested')))
+          .catch(() => setNote(t('settings.clone.note-cancel-failed')))
       }
       // 读取模型目录并装载：扫选定目录里的 .gguf 认档位，校验过就把引擎指过去。
       const loadModel = (dirArg) => {
@@ -1270,12 +1311,12 @@ window.__ModuleLoader__.load({
               // 只在目录真变了才写配置——否则 configEditor.edit 会重启插件，自动恢复时会无限重启。
               if (d.base && d.base !== String(st.ttsEngineDir || '').trim()) set('ttsEngineDir', d.base)
               setVariants(d.tiers || [])
-              setLoadNote('✓ 已装载：' + ((d.tiers || []).map((t) => t.label).join(' / ') || '模型') + '（引擎已指向 ' + d.base + '）')
+              setLoadNote(t('settings.clone.note-loaded', { tiers: (d.tiers || []).map((x) => x.label).join(' / ') || t('settings.clone.row-model'), dir: d.base }))
               load()
               loadEng()
-            } else setLoadNote('✕ 装载失败：' + (d && d.error ? d.error : '未知'))
+            } else setLoadNote(t('settings.clone.note-load-failed', { error: (d && d.error) || t('settings.clone.note-load-failed-unknown') }))
           })
-          .catch((e) => setLoadNote('✕ 装载失败：' + (e?.message || e)))
+          .catch((e) => setLoadNote(t('settings.clone.note-load-failed', { error: e?.message || e })))
       }
       // 进面板自动恢复上次装载的模型目录。
       const restoredRef = useRef(false)
@@ -1289,14 +1330,14 @@ window.__ModuleLoader__.load({
       }, [st.ttsEngineDir])
       // CustomVoice 内置音色名单：载对应尺寸的 CustomVoice 模型读。
       const loadSpeakers = (size) => {
-        setSpkNote('读取内置音色中…（首次要载模型，十几秒）')
+        setSpkNote(t('settings.clone.note-reading-speakers'))
         post('/tts-setup/speakers', { size: size || '' })
           .then((r) => r.json())
           .then((d) => {
             if (d && d.ok) {
               setSpeakers(d.speakers || [])
               setSpkNote('')
-            } else setSpkNote('✕ ' + ((d && d.error) || '读取失败'))
+            } else setSpkNote('✕ ' + ((d && d.error) || t('settings.clone.note-read-speakers-failed')))
           })
           .catch((e) => setSpkNote('✕ ' + (e?.message || e)))
       }
@@ -1305,8 +1346,8 @@ window.__ModuleLoader__.load({
         setNote('')
         post('/tts-setup/gpu-uninstall', {})
           .then((r) => r.json())
-          .then((d) => { setNote(d && d.ok ? '已卸载 GPU 加速包（引擎回落 CPU）' : '卸载失败：' + ((d && d.error) || '未知')); load(); loadEng() })
-          .catch((e) => setNote('卸载失败：' + (e?.message || e)))
+          .then((d) => { setNote(d && d.ok ? t('settings.clone.note-gpu-uninstalled') : t('settings.clone.note-gpu-uninstall-failed', { error: (d && d.error) || t('settings.clone.note-load-failed-unknown') })); load(); loadEng() })
+          .catch((e) => setNote(t('settings.clone.note-gpu-uninstall-failed', { error: e?.message || e })))
       }
       const playWav = (blob) => {
         try {
@@ -1314,7 +1355,7 @@ window.__ModuleLoader__.load({
         } catch {}
         const a = new Audio(URL.createObjectURL(blob))
         audioRef.current = a
-        a.play().catch(() => setNote('本机放不出声音，检查音频输出'))
+        a.play().catch(() => setNote(t('settings.clone.note-no-audio')))
       }
       const post = (path, body) =>
         fetch(PREFIX + path, {
@@ -1323,14 +1364,14 @@ window.__ModuleLoader__.load({
           body: JSON.stringify(body),
         }).then((r) => (r.ok ? Promise.resolve(r) : r.json().then((j) => Promise.reject(new Error((j && j.error) || 'HTTP ' + r.status)))))
       const preview = () => {
-        setBusy('试听中…')
+        setBusy(t('settings.clone.busy-preview'))
         setNote('')
         // base 且没选已存嗓 = 试听还没保存的草稿克隆 → 把表单里的草稿 refAudio/refText 递给引擎（
         // 否则引擎收到 kind=clone 又没 voice 又没 ref_audio 的空 spec，去翻空 registry.json 报「音色库读不动」）。
         const vt = String(st.ttsVoiceVariant || 'base').split('|')[0]
         const draft = vt === 'base' && !st.ttsVoice
         post('/tts/preview', {
-          text: '你好呀主人，我是' + petName(st) + '，这是我的新嗓子。',
+          text: t('settings.clone.preview-text', { name: petName(st) }),
           variant: st.ttsVoiceVariant || 'base',
           model_size: st.ttsVoiceModelSize || '',
           voice: st.ttsVoice || '',
@@ -1344,32 +1385,32 @@ window.__ModuleLoader__.load({
             setBusy('')
             playWav(b)
             // VoiceDesign 造的嗓每次都是随机的一个：攒住这段 wav，存永久音色时用。
-            if (vt === 'voicedesign') { designWavRef.current = b; setNote('这就是这句描述随机造出的一个嗓。想固定它，点下面「起名存为永久音色」——导出这段、登记成不变的真音色') }
+            if (vt === 'voicedesign') { designWavRef.current = b; setNote(t('settings.clone.note-design-random')) }
             load() // 试听成功 → host 已写验证签名，刷新让上面 TTS 灯点亮
           })
           .catch((e) => {
             setBusy('')
-            setNote('试听失败：' + (e?.message || e))
+            setNote(t('settings.clone.note-preview-failed', { error: e?.message || e }))
           })
       }
       const refTextAuto = (pathArg) => {
         const p = String(pathArg || form.refAudio || '').trim()
         if (!p) {
-          setNote('先选参考音频')
+          setNote(t('settings.clone.note-pick-audio-first'))
           return
         }
-        setBusy('识别中…')
+        setBusy(t('settings.clone.busy-recognize'))
         setNote('')
         post('/tts/ref-text', { path: p })
           .then((r) => r.json())
           .then((d) => {
             setBusy('')
             setForm((f) => ({ ...f, refText: d.text || '' }))
-            setNote(d.text ? '台词识别好了，核对一下再保存' : '这段音频里没听出人声')
+            setNote(d.text ? t('settings.clone.note-ref-text-ok') : t('settings.clone.note-no-voice'))
           })
           .catch((e) => {
             setBusy('')
-            setNote('识别失败：' + (e?.message || e))
+            setNote(t('settings.clone.note-recognize-failed', { error: e?.message || e }))
           })
       }
       // 选参考音频样本：DSH 客户端只给了 pickDirectory（没有选单文件返路径的 API）。
@@ -1384,77 +1425,77 @@ window.__ModuleLoader__.load({
         inp.click()
       })
       const saveClone = () => {
-        setBusy('验证中（首次要载模型，十几秒）…')
+        setBusy(t('settings.clone.busy-verify'))
         setNote('')
         post('/tts/clone', form)
           .then((r) => r.json())
           .then((d) => {
             setBusy('')
-            setNote('已保存音色「' + d.name + '」并设为当前')
+            setNote(t('settings.clone.note-saved-voice', { name: d.name }))
             set('ttsVoice', d.name)
             load()
           })
           .catch((e) => {
             setBusy('')
-            setNote('保存失败：' + (e?.message || e))
+            setNote(t('settings.clone.note-save-failed', { error: e?.message || e }))
           })
       }
       // VoiceDesign→永久音色用的本地常量：与 host index.js 的 TTS_NAME_MAX=40 / TTS_PREVIEW_TEXT 对齐。
       const TTS_NAME_MAX_CL = 40
       // 台词里的名字跟着设置 petName 走，与 host index.js 的 TTS_PREVIEW_TEXT 对齐。
-      const TTS_PREVIEW_TEXT_CL = '你好呀主人，我是' + petName(st) + '，这是我的新嗓子。'
+      const TTS_PREVIEW_TEXT_CL = t('settings.clone.preview-text', { name: petName(st) })
       const blobToB64 = (blob) => new Promise((res2, rej2) => {
         const fr = new FileReader()
         fr.onload = () => res2(String(fr.result).split(',')[1] || '')
-        fr.onerror = () => rej2(fr.error || new Error('读音频失败'))
+        fr.onerror = () => rej2(fr.error || new Error(t('settings.clone.err-read-audio')))
         fr.readAsDataURL(blob)
       })
       // 把刚试听到的 VoiceDesign 嗓存成永久音色（照 Hermes design→clone：导出这段 wav → 自动识别台词 →
       // 复用 tts/clone 当克隆参考音频登记 → 设默认并切到 base 嗓，从此每次念都用这个固定嗓，不再随机重造）。
       const designKeep = async () => {
         const name = String(designName || '').trim()
-        if (!name) { setNote('先给这个设计嗓起个名（1~40 字）'); return }
-        if (name.length > TTS_NAME_MAX_CL || /[<>:"/\\|?*]/.test(name)) { setNote('名字要 1~' + TTS_NAME_MAX_CL + ' 字，不能含 <>:"/\\|?*'); return }
-        if (!designWavRef.current) { setNote('先点「试听」听到一段满意的嗓，再存为永久音色'); return }
-        if (!String(st.ttsInstruct || '').trim()) { setNote('先填一句声音描述'); return }
-        setBusy('导出这段中…')
+        if (!name) { setNote(t('settings.clone.note-design-name-required')); return }
+        if (name.length > TTS_NAME_MAX_CL || /[<>:"/\\|?*]/.test(name)) { setNote(t('settings.clone.note-design-name-invalid')); return }
+        if (!designWavRef.current) { setNote(t('settings.clone.note-design-preview-first')); return }
+        if (!String(st.ttsInstruct || '').trim()) { setNote(t('settings.clone.note-design-instruct-required')); return }
+        setBusy(t('settings.clone.busy-design-export'))
         setNote('')
         try {
           const b64 = await blobToB64(designWavRef.current)
           const d1 = await post('/tts/design/export', { wavB64: b64 }).then((r) => r.json())
-          setBusy('自动识别台词中…')
+          setBusy(t('settings.clone.busy-design-recognize'))
           const d2 = await post('/tts/ref-text', { path: d1.path }).then((r) => r.json())
           const refText = String((d2 && d2.text) || '').trim() || TTS_PREVIEW_TEXT_CL
-          setBusy('验证入库中（首次要载模型，十几秒）…')
-          const d3 = await post('/tts/clone', { name, refAudio: d1.path, refText, description: '设计嗓：' + String(st.ttsInstruct || '').trim() }).then((r) => r.json())
+          setBusy(t('settings.clone.busy-design-verify'))
+          const d3 = await post('/tts/clone', { name, refAudio: d1.path, refText, description: t('settings.clone.design-desc-prefix', { text: String(st.ttsInstruct || '').trim() }) }).then((r) => r.json())
           setBusy('')
           set('ttsVoiceVariant', 'base')
           setVariant('base|' + (st.ttsVoiceModelSize || '1.7b'))
           set('ttsVoice', d3.name)
-          setNote('✓ 已把这句描述随机造出的嗓存成永久音色「' + d3.name + '」，已设为当前（下次切到 Base 变体就能看到它）')
+          setNote(t('settings.clone.note-design-saved', { name: d3.name }))
           setDesignName('')
           designWavRef.current = null
           load()
         } catch (e) {
           setBusy('')
-          setNote('存为永久音色失败：' + (e?.message || e))
+          setNote(t('settings.clone.note-design-save-failed', { error: e?.message || e }))
         }
       }
       // 另存为参考音：把刚试听到的这段设计嗓 wav 落成电脑里的一个 .wav 文件。
       // DSH 客户端只有原生 pickDirectory（没有「另存为单文件」对话框，client.js:581），所以选目录 → host
       // 的 tts/design/export（index.js:1815 已支持 path 参数、自动补 .wav、校验文件夹）写 <名字>.wav。
       const designExportRef = async () => {
-        if (!designWavRef.current) { setNote('先点「试听」造出一段嗓，再导出为参考音频'); return }
+        if (!designWavRef.current) { setNote(t('settings.clone.note-export-ref-first')); return }
         let dir = String(designDir || '').trim()
         if (!dir) {
-          if (!_pickDir) { setNote('这台客户端没给目录选择器，请先点旁边「选择目录」手动填一个'); return }
+          if (!_pickDir) { setNote(t('settings.clone.note-no-dir-picker')); return }
           try { dir = String(await _pickDir() || '').trim() } catch { return }
           if (!dir) return
           setDesignDir(dir)
         }
         let base = String(designName || '').trim().replace(/[<>:"/\\|?*]/g, '').replace(/[. ]+$/, '')
         if (!base) base = 'design-' + new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-        setBusy('导出为参考音频中…')
+        setBusy(t('settings.clone.busy-export-ref'))
         setNote('')
         try {
           const b64 = await blobToB64(designWavRef.current)
@@ -1462,27 +1503,27 @@ window.__ModuleLoader__.load({
           const dest = dir + sep + base + '.wav'
           const d = await post('/tts/design/export', { wavB64: b64, path: dest }).then((r) => r.json())
           setBusy('')
-          if (!d || d.ok === false) { setNote('导出失败：' + ((d && d.error) || '未知')); return }
-          setNote('✓ 已导出为参考音频：' + (d.path || dest))
+          if (!d || d.ok === false) { setNote(t('settings.clone.note-export-failed', { error: (d && d.error) || t('settings.clone.note-load-failed-unknown') })); return }
+          setNote(t('settings.clone.note-exported', { path: d.path || dest }))
         } catch (e) {
           setBusy('')
-          setNote('导出为参考音频失败：' + (e?.message || e))
+          setNote(t('settings.clone.note-export-ref-failed', { error: e?.message || e }))
         }
       }
       const del = () => {
         const name = st.ttsVoice || (status && status.defaultVoice) || ''
         if (!name) return
-        setBusy('删除中…')
+        setBusy(t('settings.clone.busy-delete'))
         post('/tts/voice-delete', { name })
           .then(() => {
             setBusy('')
-            setNote('已从音色库删除「' + name + '」')
+            setNote(t('settings.clone.note-deleted', { name }))
             if (st.ttsVoice === name) set('ttsVoice', '')
             load()
           })
           .catch(() => {
             setBusy('')
-            setNote('删除失败')
+            setNote(t('settings.clone.note-delete-failed'))
           })
       }
       const s = status
@@ -1490,13 +1531,13 @@ window.__ModuleLoader__.load({
       const curVoice = st.ttsVoice || (s && s.defaultVoice) || ''
       const engDesc = s
         ? s.engineOk
-          ? '引擎' + (s.running ? '正在跑' : '待命（要念时自动拉起，闲置自己退）') + ' · python=' + (s.pyMode === 'embed' ? '自带' : '复用 venv') + ' · 模型文件 ' + s.modelFiles + ' 个 · ' + (s.cudaPack ? 'GPU 加速包已装' : '无 GPU 包（只能 CPU）')
-          : '引擎没就绪：' + (s.missing || '未知原因')
-        : '查不到引擎状态（host 在跑吗）'
+          ? t('settings.clone.eng.engine-prefix') + (s.running ? t('settings.clone.eng.running') : t('settings.clone.eng.standby')) + ' · python=' + (s.pyMode === 'embed' ? t('settings.clone.eng.python-embed') : t('settings.clone.eng.python-venv')) + t('settings.clone.eng.model-files-suffix', { n: s.modelFiles }) + (s.cudaPack ? t('settings.clone.eng.cuda-installed') : t('settings.clone.eng.no-cuda'))
+          : t('settings.clone.eng.not-ready', { reason: s.missing || t('settings.clone.eng.not-ready-unknown') })
+        : t('settings.clone.eng.status-unknown')
       const catalog = (eng && eng.catalog) || []
       const needPy = !eng || !eng.embed || !eng.pipOk
       const needModel = !eng || !eng.localModels
-      const mbOf = (m) => (m && m.mb ? '（约 ' + m.mb + 'MB）' : '')
+      const mbOf = (m) => (m && m.mb ? t('settings.clone.mb-of', { mb: m.mb }) : '')
       const jobPct = job && typeof job.pct === 'number' ? Math.max(0, Math.min(100, Math.round(job.pct))) : 0
       const jobSpeed = job && job.speed ? ' · ' + (job.speed / 1048576).toFixed(1) + ' MB/s' : ''
       // 模型变体 + 量化拆两个下拉：pick 仍是 combo|quant，两个 Sel 各改一半
@@ -1506,59 +1547,59 @@ window.__ModuleLoader__.load({
       const quantOpts = catalog.filter((m) => m.combo === pickCombo).map((m) => ({ value: m.quant, label: String(m.quant).toUpperCase() + mbOf(m) }))
       return Card({
         icon: '🧬',
-        title: '语音克隆',
-        badge: s ? (s.engineOk ? '本机引擎就绪 ✓' : '引擎缺') : '检查中…',
+        title: t('settings.clone.title'),
+        badge: s ? (s.engineOk ? t('settings.clone.badge-ready') : t('settings.clone.badge-missing')) : t('settings.clone.badge-checking'),
         children: [
-          Row({ label: '优先用克隆嗓子', desc: '引擎起不来或合成失败自动回落系统嗓子；听写和唤醒不受影响', children: Switch({ value: st.ttsCloneEnabled !== false, onChange: (v) => set('ttsCloneEnabled', v) }) }),
-          Row({ label: '引擎状态', desc: engDesc, children: MiniBtn({ text: '重新检查', onClick: () => { load(); loadEng() } }) }),
+          Row({ label: t('settings.clone.row-clone-priority'), desc: t('settings.clone.row-clone-priority-desc'), children: Switch({ value: st.ttsCloneEnabled !== false, onChange: (v) => set('ttsCloneEnabled', v) }) }),
+          Row({ label: t('settings.clone.row-engine-status'), desc: engDesc, children: MiniBtn({ text: t('settings.clone.btn-recheck'), onClick: () => { load(); loadEng() } }) }),
           // 安装/装载向导：常驻显示。
           // 缺什么装什么，全程本机下载（python.org / huggingface.co / GitHub release），断点续传可取消。
           eng
             ? Card({
                 icon: '📦',
-                title: '一键安装',
-                badge: running ? '下载中' : (eng && eng.pipOk ? '依赖已装好' : '依赖待装') + ' · ' + (eng && eng.localModels ? '模型已装载' : '模型待装载'),
+                title: t('settings.clone.card-install'),
+                badge: running ? t('settings.clone.badge-downloading') : (eng && eng.pipOk ? t('settings.clone.badge-deps-ok') : t('settings.clone.badge-deps-pending')) + ' · ' + (eng && eng.localModels ? t('settings.clone.badge-model-loaded') : t('settings.clone.badge-model-pending')),
                 children: [
                   Row({
-                    label: 'Python 环境',
-                    desc: eng.embed && eng.pipOk ? '已装好（自带 embeddable python + 依赖）' : '缺：装一个独立小 python（约 10MB + pip 依赖），只给引擎用',
-                    children: eng.embed && eng.pipOk ? null : MiniBtn({ text: eng.embed && !eng.pipOk ? '补装依赖' : '安装', disabled: running, onClick: () => startJob('python') }),
+                    label: t('settings.clone.row-python'),
+                    desc: eng.embed && eng.pipOk ? t('settings.clone.python-ok') : t('settings.clone.python-missing'),
+                    children: eng.embed && eng.pipOk ? null : MiniBtn({ text: eng.embed && !eng.pipOk ? t('settings.clone.btn-fix-deps') : t('settings.clone.btn-install-python'), disabled: running, onClick: () => startJob('python') }),
                   }),
                   Row({
-                    label: '模型',
-                    desc: (needModel ? '从 huggingface.co 下载（官网慢就走 hf-mirror 镜像，断点续传）· 本机磁盘：' + (drives.length ? drives.map((d) => d.root + ' 剩 ' + (d.free / 1073741824).toFixed(0) + 'G').join(' · ') : '读取中…') : '本地已有 ' + eng.localModels + ' 个模型文件') + '。下面选模型变体和量化档位',
+                    label: t('settings.clone.note-loaded-tiers-fallback'),
+                    desc: (needModel ? t('settings.clone.model-download-desc') + (drives.length ? drives.map((d) => t('settings.clone.model-disk-free', { root: d.root, n: (d.free / 1073741824).toFixed(0) })).join(' · ') : t('settings.clone.model-reading')) : t('settings.clone.model-local', { n: eng.localModels })) + t('settings.clone.model-tail'),
                     children: Sel({ value: pickCombo, options: variantOpts.length ? variantOpts : [{ value: pickCombo, label: pickCombo }], onChange: (v) => { const fq = (catalog.find((m) => m.combo === v) || {}).quant || 'q8_0'; setPick(v + '|' + fq) } }),
                   }),
                   Row({
-                    label: '量化',
-                    desc: '量化越小越省内存/显存、下载也越小；Q8_0 最接近原音质（内置音色/描述造声只有 Q8_0）',
+                    label: t('settings.clone.row-quant'),
+                    desc: t('settings.clone.quant-desc'),
                     children: Sel({ value: pickQuant, options: quantOpts.length ? quantOpts : [{ value: pickQuant, label: pickQuant }], onChange: (v) => setPick(pickCombo + '|' + v) }),
                   }),
                   Row({
-                    label: '下载目录',
-                    desc: '点「选择目录」挑一个文件夹；留空＝插件默认目录。下载时自动在其下建 qwen3-tts-1.7b 子文件夹',
+                    label: t('settings.clone.row-download-dir'),
+                    desc: t('settings.clone.download-dir-desc'),
                     children: [
-                      MiniBtn({ text: '选择目录', disabled: running, onClick: async () => { if (!_pickDir) return; try { const p = await _pickDir(); if (p) setModelDir(p) } catch {} } }),
-                      h('span', { title: modelDir.trim() || '', style: { maxWidth: 260, fontSize: 12, opacity: 0.8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', padding: '6px 8px', border: '1px solid rgba(127,127,127,.25)', borderRadius: 6 } }, modelDir.trim() || '未选（用插件默认目录）'),
-                      MiniBtn({ text: '下载', disabled: running || !eng.embed || !eng.pipOk, onClick: () => { const [combo, quant] = pick.split('|'); const parent = modelDir.trim().replace(/[\\/]+$/, ''); const base = parent ? parent + '\\qwen3-tts-1.7b' : ''; if (base) set('ttsEngineDir', base); startJob('model', { combo, quant, dir: base }) } }),
+                      MiniBtn({ text: t('settings.clone.btn-pick-dir'), disabled: running, onClick: async () => { if (!_pickDir) return; try { const p = await _pickDir(); if (p) setModelDir(p) } catch {} } }),
+                      h('span', { title: modelDir.trim() || '', style: { maxWidth: 260, fontSize: 12, opacity: 0.8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', padding: '6px 8px', border: '1px solid rgba(127,127,127,.25)', borderRadius: 6 } }, modelDir.trim() || t('settings.clone.dir-unset-default')),
+                      MiniBtn({ text: t('settings.clone.btn-download'), disabled: running || !eng.embed || !eng.pipOk, onClick: () => { const [combo, quant] = pick.split('|'); const parent = modelDir.trim().replace(/[\\/]+$/, ''); const base = parent ? parent + '\\qwen3-tts-1.7b' : ''; if (base) set('ttsEngineDir', base); startJob('model', { combo, quant, dir: base }) } }),
                     ],
                   }),
                   Row({
-                    label: 'GPU 加速包',
-                    desc: eng.cudaPack ? '已装（CUDA 版 ggml + cuBLAS，N 卡提速）' : 'CPU 模式引擎已自带（CPU 包内置，N 卡和非 N 卡都能用 CPU 出声，无需下载）。GPU 加速包只是 NVIDIA 显卡提速用的可选件（约 733MB）——AMD / 核显 / 无独显用户不用下，念读照常工作。在线下载慢的话（国内代理普遍只有零点几 MB/s），可以用浏览器／IDM／网盘等别的工具从这个发布页手动下载同一个包：github.com/LuuMoss/dsh-yache-pet/releases/tag/cuda-pack-v1（文件 yache-cuda-windows-x64.zip），解压后把里面的文件直接拷进 %LOCALAPPDATA%\\dsh-yache-pet\\yache-cuda（粘贴到资源管理器地址栏就能进；没有这个文件夹就先新建），拷完点右边「重新体检」就会认出已装。',
+                    label: t('settings.clone.row-gpu'),
+                    desc: eng.cudaPack ? t('settings.clone.gpu-installed') : t('settings.clone.gpu-desc'),
                     children: [
-                      MiniBtn({ text: eng.cudaPack ? '卸载' : '下载', disabled: running, onClick: () => (eng.cudaPack ? uninstallGpu() : startJob('gpu')) }),
+                      MiniBtn({ text: eng.cudaPack ? t('settings.clone.btn-uninstall') : t('settings.clone.btn-download'), disabled: running, onClick: () => (eng.cudaPack ? uninstallGpu() : startJob('gpu')) }),
                       // 手动拷完 dll 后不用关页面重开，点一下立刻重认
-                      MiniBtn({ text: '重新体检', disabled: running, onClick: () => { load(); loadEng() } }),
+                      MiniBtn({ text: t('settings.clone.btn-recheck-gpu'), disabled: running, onClick: () => { load(); loadEng() } }),
                     ],
                   }),
                   Row({
-                    label: '读取模型并装载',
-                    desc: '电脑里已有模型（含装插件前就有的）？点「选择目录」选模型根目录（含 models 子文件夹，里面有 qwen-talker-*.gguf），再点「读取装载」——校验通过就把引擎指过去，上面徽标变「模型已装载」',
+                    label: t('settings.clone.row-load-model'),
+                    desc: t('settings.clone.load-model-desc'),
                     children: [
-                      MiniBtn({ text: '选择目录', disabled: running, onClick: async () => { if (!_pickDir) return; try { const p = await _pickDir(); if (p) setLoadDir(p) } catch {} } }),
-                      h('span', { title: loadDir.trim() || '', style: { maxWidth: 240, fontSize: 12, opacity: 0.8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', padding: '6px 8px', border: '1px solid rgba(127,127,127,.25)', borderRadius: 6 } }, loadDir.trim() || '未选'),
-                      MiniBtn({ text: '读取装载', disabled: running || !loadDir.trim(), onClick: loadModel }),
+                      MiniBtn({ text: t('settings.clone.btn-pick-dir'), disabled: running, onClick: async () => { if (!_pickDir) return; try { const p = await _pickDir(); if (p) setLoadDir(p) } catch {} } }),
+                      h('span', { title: loadDir.trim() || '', style: { maxWidth: 240, fontSize: 12, opacity: 0.8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', padding: '6px 8px', border: '1px solid rgba(127,127,127,.25)', borderRadius: 6 } }, loadDir.trim() || t('settings.clone.dir-unset')),
+                      MiniBtn({ text: t('settings.clone.btn-load-model'), disabled: running || !loadDir.trim(), onClick: loadModel }),
                     ],
                   }),
                   loadNote ? h('div', { style: { fontSize: 12, opacity: 0.8, padding: '2px 2px 4px', whiteSpace: 'pre-wrap' } }, loadNote) : null,
@@ -1566,39 +1607,39 @@ window.__ModuleLoader__.load({
                     ? [
                         h('div', { key: 'p', style: { height: 8, borderRadius: 4, background: 'rgba(128,128,128,0.18)', overflow: 'hidden', margin: '6px 0' }, children: h('div', { style: { height: '100%', width: jobPct + '%', background: ACCENT, transition: 'width .4s' } }) }),
                         h('div', { key: 't', style: { fontSize: 12, opacity: 0.75 } }, (job.label || '') + ' · ' + (job.phase || '') + ' ' + jobPct + '%' + jobSpeed),
-                        Row({ label: ' ', desc: (job.log && job.log.length ? job.log[job.log.length - 1] : '') || '…', children: MiniBtn({ text: '取消', onClick: cancelJob }) }),
+                        Row({ label: ' ', desc: (job.log && job.log.length ? job.log[job.log.length - 1] : '') || '…', children: MiniBtn({ text: t('mic.btn-cancel'), onClick: cancelJob }) }),
                       ]
                     : null,
-                  job && job.doneAt && !job.error && !job.cancelled ? h('div', { key: 'ok', style: { fontSize: 12, color: '#2e7d32', padding: '4px 2px' } }, '✓ ' + (job.label || '任务') + ' 完成') : null,
-                  job && job.cancelled ? h('div', { key: 'cx', style: { fontSize: 12, color: '#a07a1f', padding: '4px 2px' } }, '⏸ ' + (job.label || '任务') + ' 已取消 · 已下载的部分留着，再点接着下') : null,
-                  job && job.error ? h('div', { key: 'er', style: { fontSize: 12, color: '#c62828', padding: '4px 2px', whiteSpace: 'pre-wrap' } }, '✕ ' + job.error) : null,
+                  job && job.doneAt && !job.error && !job.cancelled ? h('div', { key: 'ok', style: { fontSize: 12, color: '#2e7d32', padding: '4px 2px' } }, t('settings.clone.job-done', { label: job.label || t('settings.clone.job-label-fallback') })) : null,
+                  job && job.cancelled ? h('div', { key: 'cx', style: { fontSize: 12, color: '#a07a1f', padding: '4px 2px' } }, t('settings.clone.job-cancelled', { label: job.label || t('settings.clone.job-label-fallback') })) : null,
+                  job && job.error ? h('div', { key: 'er', style: { fontSize: 12, color: '#c62828', padding: '4px 2px', whiteSpace: 'pre-wrap' } }, t('settings.clone.job-failed', { error: job.error })) : null,
                 ],
               })
             : null,
-          Row({ label: '模型变体', desc: variants.length ? '选好模型目录点「读取装载」，扫出变体后这里才会出现参数菜单' : '先在上方「读取模型并装载」装载模型目录，这里才会出现变体', children: variants.length ? Sel({ value: variant, options: (() => { const seen = new Set(); const out = []; for (const t of variants) { const vt = String(t.combo).split('-')[1] || ''; if (vt === 'voicedesign' && String(t.size).toLowerCase() === '0.6b') continue; const key = vt + '|' + String(t.size); if (seen.has(key)) continue; seen.add(key); out.push({ value: key, label: (VARIANT_DESC[vt] || vt) + ' · ' + String(t.size).toUpperCase() }) } return out })(), onChange: (v) => { setVariant(v); const [vt, sz] = v.split('|'); set('ttsVoiceVariant', vt); set('ttsVoiceModelSize', sz) } }) : null }),
-          String(variant).split('|')[0] === 'base' ? Row({ label: '选择音色', desc: voices.length ? '选一个已保存的克隆嗓（Base 变体要先「新建克隆音色」测试+保存后名字才在这）' : '还没有克隆嗓——先在下面「新建克隆音色」录/传参考音频、试听、保存，名字才会出现在这里', children: Sel({ value: st.ttsVoice || '', options: [{ value: '', label: voices.length ? '默认（' + ((s && s.defaultVoice) || '无') + '）' : '（先去下面新建克隆音色）' }].concat(voices.map((v) => ({ value: v, label: v }))), onChange: (v) => set('ttsVoice', v) }) }) : null,
-          String(variant).split('|')[0] === 'customvoice' ? Row({ label: '内置音色', desc: speakers.length ? 'CustomVoice 模型自带的内置音色/方言，挑一个' : '点「读取内置音色」载 CustomVoice 模型读出名单（首次十几秒）', children: [Sel({ value: st.ttsSpeaker || '', options: (() => { const opts = [{ value: '', label: speakers.length ? '（选一个内置音色）' : '（先点读取）' }]; const seen = new Set(['']); const saved = String(st.ttsSpeaker || '').trim(); if (saved && !speakers.includes(saved)) { opts.push({ value: saved, label: saved + '（上次保存）' }); seen.add(saved) } for (const v of speakers) { if (seen.has(v)) continue; seen.add(v); opts.push({ value: v, label: v }) } return opts })(), onChange: (v) => set('ttsSpeaker', v) }), MiniBtn({ text: '读取内置音色', disabled: !!busy, onClick: () => loadSpeakers((st.ttsVoiceModelSize || '').trim()) })] }) : null,
-          String(variant).split('|')[0] === 'voicedesign' ? Row({ label: '声音描述', desc: '用一句话描述要的声音（性别/年龄/语气等），引擎据此造声', children: Area({ value: st.ttsInstruct || '', rows: 2, w: 430, placeholder: '例：温柔年轻的中文女声，语速偏慢，带笑意', onChange: (v) => set('ttsInstruct', v) }) }) : null,
+          Row({ label: t('settings.clone.row-variant'), desc: variants.length ? t('settings.clone.variant-desc-picked') : t('settings.clone.variant-desc-load-first'), children: variants.length ? Sel({ value: variant, options: (() => { const seen = new Set(); const out = []; for (const t of variants) { const vt = String(t.combo).split('-')[1] || ''; if (vt === 'voicedesign' && String(t.size).toLowerCase() === '0.6b') continue; const key = vt + '|' + String(t.size); if (seen.has(key)) continue; seen.add(key); out.push({ value: key, label: (VARIANT_DESC[vt] || vt) + ' · ' + String(t.size).toUpperCase() }) } return out })(), onChange: (v) => { setVariant(v); const [vt, sz] = v.split('|'); set('ttsVoiceVariant', vt); set('ttsVoiceModelSize', sz) } }) : null }),
+          String(variant).split('|')[0] === 'base' ? Row({ label: t('settings.clone.row-pick-voice'), desc: voices.length ? t('settings.clone.pick-voice-desc-has') : t('settings.clone.pick-voice-desc-empty'), children: Sel({ value: st.ttsVoice || '', options: [{ value: '', label: voices.length ? t('settings.clone.voice-default-option', { name: (s && s.defaultVoice) || '无' }) : t('settings.clone.voice-none-option') }].concat(voices.map((v) => ({ value: v, label: v }))), onChange: (v) => set('ttsVoice', v) }) }) : null,
+          String(variant).split('|')[0] === 'customvoice' ? Row({ label: t('settings.clone.row-speaker'), desc: speakers.length ? t('settings.clone.speaker-desc-has') : t('settings.clone.speaker-desc-empty'), children: [Sel({ value: st.ttsSpeaker || '', options: (() => { const opts = [{ value: '', label: speakers.length ? t('settings.clone.speaker-option-one') : t('settings.clone.speaker-option-read-first') }]; const seen = new Set(['']); const saved = String(st.ttsSpeaker || '').trim(); if (saved && !speakers.includes(saved)) { opts.push({ value: saved, label: t('settings.clone.speaker-option-saved', { name: saved }) }); seen.add(saved) } for (const v of speakers) { if (seen.has(v)) continue; seen.add(v); opts.push({ value: v, label: v }) } return opts })(), onChange: (v) => set('ttsSpeaker', v) }), MiniBtn({ text: t('settings.clone.btn-read-speakers'), disabled: !!busy, onClick: () => loadSpeakers((st.ttsVoiceModelSize || '').trim()) })] }) : null,
+          String(variant).split('|')[0] === 'voicedesign' ? Row({ label: t('settings.clone.row-instruct'), desc: t('settings.clone.instruct-desc'), children: Area({ value: st.ttsInstruct || '', rows: 2, w: 430, placeholder: t('settings.clone.instruct-placeholder'), onChange: (v) => set('ttsInstruct', v) }) }) : null,
           spkNote ? h('div', { style: { fontSize: 12, opacity: 0.7, padding: '2px 2px 4px' } }, spkNote) : null,
-          String(variant).split('|')[0] === 'base' ? Row({ label: '参考音频', desc: '本机 wav 路径，5~10 秒干净人声就够', children: [Txt({ value: form.refAudio, w: 300, onChange: (v) => setForm((f) => ({ ...f, refAudio: v })) }), MiniBtn({ text: '选择音频', disabled: !!busy, onClick: async () => { const p = await pickAudioFile(); if (p) { setForm((f) => ({ ...f, refAudio: p })); refTextAuto(p) } } })] }) : null,
-          String(variant).split('|')[0] === 'base' ? Row({ label: '参考台词', desc: '参考音频里说的原话，选完音频自动识别填进来；转写不一定 100% 准，可在下面框里精修', children: MiniBtn({ text: busy === '识别中…' ? busy : '自动识别', disabled: !!busy || !form.refAudio, onClick: () => refTextAuto() }) }) : null,
-          String(variant).split('|')[0] === 'base' ? Area({ value: form.refText, rows: 3, w: 430, placeholder: '台词要跟音频一字一句对上，对不上克隆会发飘', onChange: (v) => setForm((f) => ({ ...f, refText: v })) }) : null,
-          String(variant).split('|')[0] === 'base' ? Row({ label: '新克隆名字', desc: '1~40 字，不能含 <>:"/\\|?*', children: Txt({ value: form.name, w: 140, onChange: (v) => setForm((f) => ({ ...f, name: v })) }) }) : null,
-          Row({ label: '试听当前音色', desc: '现合成一句测试话（首次要载模型，十几秒）；试听成功出声后，上面「TTS 语音合成」灯才会点亮' + (String(variant).split('|')[0] === 'voicedesign' ? '。注意：描述造声每次试听都随机换一个嗓，这段只是其中一个' : ''), children: MiniBtn({ text: busy === '试听中…' ? busy : '▶ 试听', disabled: !!busy || !(s && s.engineOk), onClick: preview }) }),
-          String(variant).split('|')[0] === 'voicedesign' ? Row({ label: '起名存为永久音色', desc: '这句描述每次只随机造一个嗓、留不住。点这个把刚才试听那段导出→自动识别台词→登记成固定音色存进音色库，下次切 Base 变体就能一直用它', children: [Txt({ value: designName, w: 140, placeholder: '起个名字', onChange: (v) => setDesignName(v) }), MiniBtn({ text: busy || '存为永久音色', disabled: !!busy || !(s && s.engineOk) || !designName.trim(), onClick: designKeep })] }) : null,
-          String(variant).split('|')[0] === 'voicedesign' ? Row({ label: '导出为参考音频', desc: '把刚才试听这段设计嗓存成一个 .wav 文件到你选的电脑文件夹（用上面起的名字命名，没起名就按时间戳），方便备份或挪去别处当参考音', children: [Txt({ value: designDir, w: 250, placeholder: '目标文件夹（可留空，点下面按钮会弹选择框）', onChange: (v) => setDesignDir(v) }), MiniBtn({ text: '选择目录', disabled: !!busy, onClick: async () => { if (!_pickDir) return; try { const p = await _pickDir(); if (p) setDesignDir(p) } catch {} } }), MiniBtn({ text: busy || '导出为参考音频', disabled: !!busy || !designWavRef.current, onClick: designExportRef })] }) : null,
-          String(variant).split('|')[0] === 'customvoice' ? Row({ label: '保存音色', desc: '音色选择已自动存好；上面「试听当前音色」出声通过后，「TTS 语音合成」灯即点亮', children: MiniBtn({ text: '保存音色', disabled: !!busy || !(s && s.engineOk), onClick: () => { setNote('✓ 已保存音色：试听出声通过即点亮上面 TTS 语音合成灯'); load() } }) }) : null,
+          String(variant).split('|')[0] === 'base' ? Row({ label: t('settings.clone.row-ref-audio'), desc: t('settings.clone.ref-audio-desc'), children: [Txt({ value: form.refAudio, w: 300, onChange: (v) => setForm((f) => ({ ...f, refAudio: v })) }), MiniBtn({ text: t('settings.clone.btn-pick-audio'), disabled: !!busy, onClick: async () => { const p = await pickAudioFile(); if (p) { setForm((f) => ({ ...f, refAudio: p })); refTextAuto(p) } } })] }) : null,
+          String(variant).split('|')[0] === 'base' ? Row({ label: t('settings.clone.row-ref-text'), desc: t('settings.clone.ref-text-desc'), children: MiniBtn({ text: busy === t('settings.clone.busy-recognize') ? busy : t('settings.clone.btn-auto-recognize'), disabled: !!busy || !form.refAudio, onClick: () => refTextAuto() }) }) : null,
+          String(variant).split('|')[0] === 'base' ? Area({ value: form.refText, rows: 3, w: 430, placeholder: t('settings.clone.ref-text-placeholder'), onChange: (v) => setForm((f) => ({ ...f, refText: v })) }) : null,
+          String(variant).split('|')[0] === 'base' ? Row({ label: t('settings.clone.row-new-name'), desc: t('settings.clone.new-name-desc'), children: Txt({ value: form.name, w: 140, onChange: (v) => setForm((f) => ({ ...f, name: v })) }) }) : null,
+          Row({ label: t('settings.clone.row-preview'), desc: t('settings.clone.preview-desc') + (String(variant).split('|')[0] === 'voicedesign' ? t('settings.clone.preview-desc-design') : ''), children: MiniBtn({ text: busy === t('settings.clone.busy-preview') ? busy : t('settings.clone.btn-preview'), disabled: !!busy || !(s && s.engineOk), onClick: preview }) }),
+          String(variant).split('|')[0] === 'voicedesign' ? Row({ label: t('settings.clone.row-design-keep'), desc: t('settings.clone.design-keep-desc'), children: [Txt({ value: designName, w: 140, placeholder: t('settings.clone.design-name-placeholder'), onChange: (v) => setDesignName(v) }), MiniBtn({ text: busy || t('settings.clone.btn-design-keep'), disabled: !!busy || !(s && s.engineOk) || !designName.trim(), onClick: designKeep })] }) : null,
+          String(variant).split('|')[0] === 'voicedesign' ? Row({ label: t('settings.clone.row-design-export'), desc: t('settings.clone.design-export-desc'), children: [Txt({ value: designDir, w: 250, placeholder: t('settings.clone.design-dir-placeholder'), onChange: (v) => setDesignDir(v) }), MiniBtn({ text: t('settings.clone.btn-pick-dir'), disabled: !!busy, onClick: async () => { if (!_pickDir) return; try { const p = await _pickDir(); if (p) setDesignDir(p) } catch {} } }), MiniBtn({ text: busy || t('settings.clone.btn-design-export'), disabled: !!busy || !designWavRef.current, onClick: designExportRef })] }) : null,
+          String(variant).split('|')[0] === 'customvoice' ? Row({ label: t('settings.clone.row-save-speaker'), desc: t('settings.clone.save-speaker-desc'), children: MiniBtn({ text: t('settings.clone.btn-save-speaker'), disabled: !!busy || !(s && s.engineOk), onClick: () => { setNote(t('settings.clone.note-speaker-saved')); load() } }) }) : null,
           String(variant).split('|')[0] === 'base' ? Row({
-            label: '保存克隆',
-            desc: '先让引擎一次性验证「这词能响」，通过才入库，错误原文回显',
+            label: t('settings.clone.row-save-clone'),
+            desc: t('settings.clone.save-clone-desc'),
             children: [
-              MiniBtn({ text: busy || '保存', disabled: !!busy || !(s && s.engineOk) || !form.name || !form.refAudio || !form.refText, onClick: saveClone }),
-              MiniBtn({ text: '删除当前音色', disabled: !!busy || !curVoice, title: '从音色库删掉「' + curVoice + '」（音频文件不动）', onClick: del }),
+              MiniBtn({ text: busy || t('settings.clone.btn-save'), disabled: !!busy || !(s && s.engineOk) || !form.name || !form.refAudio || !form.refText, onClick: saveClone }),
+              MiniBtn({ text: t('settings.clone.btn-delete-current'), disabled: !!busy || !curVoice, title: t('settings.clone.btn-delete-current-title', { name: curVoice }), onClick: del }),
             ],
           }) : null,
           note ? h('div', { style: { fontSize: 12, opacity: 0.7, padding: '8px 2px 2px' } }, note) : null,
-          Row({ label: '数据目录', desc: '固定 DSH 这边 %LOCALAPPDATA%\\dsh-yache-pet（python、音色库、CUDA 包都在这）' }),
-          Row({ label: '引擎脚本目录', desc: '空=自动用插件自带 engine\\（dsh_worker.py 在这，一般不用动）', children: Txt({ value: st.ttsEngineSrc || '', w: 240, placeholder: '自动', onChange: (v) => set('ttsEngineSrc', v) }) }),
+          Row({ label: t('settings.clone.row-data-dir'), desc: t('settings.clone.data-dir-desc') }),
+          Row({ label: t('settings.clone.row-engine-src'), desc: t('settings.clone.engine-src-desc'), children: Txt({ value: st.ttsEngineSrc || '', w: 240, placeholder: t('settings.clone.engine-src-placeholder'), onChange: (v) => set('ttsEngineSrc', v) }) }),
         ],
       })
     }
@@ -1783,11 +1824,11 @@ window.__ModuleLoader__.load({
         wakeSegRef.current = false
         if (blob.size < 2000) {
           if (chat) return // 连续模式下这段压根没声音（多半是闲置到点关的静音段）：静默收麦回唤醒耳，不弹窗
-          flash('没录到声音：多半是输入设备选错了，换个设备再试', 5000)
+          flash(t('mic.flash-no-audio'), 5000)
           return
         }
         setBusy(true)
-        setStatus('转写中…')
+        setStatus(t('mic.status-transcribing'))
         try {
           const ab = await blob.arrayBuffer()
           const ac = new AudioContext({ sampleRate: 16000 })
@@ -1807,7 +1848,7 @@ window.__ModuleLoader__.load({
           })
           const d = await r.json().catch(() => ({}))
           if (!r.ok) {
-            flash('转写失败：' + (d.error || 'HTTP ' + r.status), 6000)
+            flash(t('mic.flash-transcribe-failed', { error: d.error || 'HTTP ' + r.status }), 6000)
             // 连续模式下一次转写失败不收麦：静默重开继续听（「没说停止词就一直监听一直对话」；
             // 小窗 runtime\desktop\pet.js 同款同改）
             if (chat) {
@@ -1817,12 +1858,12 @@ window.__ModuleLoader__.load({
           } else if (chat && wakeSeg) {
             // 唤醒段服务端已处理（剥词发送 / 只喊词回应答提示）：客户端只管续听。
             // 发送失败只提示，**不收麦**
-            if (d.followError) flash('转写好了但没发进会话：' + d.followError, 6000)
+            if (d.followError) flash(t('mic.flash-follow-failed', { error: d.followError }), 6000)
             chatEmptyRef.current = 0
             keepChatRef.current = true
           } // 唤醒段：剥词发送与服务端应答都在 host 做，这里只续听
           else if (!d.text) {
-            if (!chat) flash('转写为空：多半录的是静音，换个输入设备试试', 5000)
+            if (!chat) flash(t('mic.flash-empty'), 5000)
             else {
               // 空转写一律只续听不收麦：麦克风只在停止词（或闲置闸 chatIdleSec）时关。
               // 旧版连吃 3 段空就收麦，但续话耳开了回声消除＋降噪，等回答的空档里
@@ -1832,8 +1873,8 @@ window.__ModuleLoader__.load({
             }
           } // 连续模式空转写=没词，处理见上
           else if (chat && matchStopWord(d.text, CFG.stopWords)) {
-            flash('对话结束 ✓', 2000)
-            if (cfg.bubbleEnabled && petBubbleOnly) petBubbleOnly('对话结束 ✓') // 停止词：不发不续，麦克风就此关上 + 桌宠气泡应一声
+            flash(t('mic.flash-chat-ended'), 2000)
+            if (cfg.bubbleEnabled && petBubbleOnly) petBubbleOnly(t('bubble.wake-stop-end')) // 停止词：不发不续，麦克风就此关上 + 桌宠气泡应一声
           }
           else if (chat) {
             chatEmptyRef.current = 0
@@ -1853,16 +1894,16 @@ window.__ModuleLoader__.load({
               } catch (e) {
                 f = { followError: String(e?.message || e) }
               }
-              if (f.followError) flash('转写好了但没发进会话：' + f.followError, 6000)
+              if (f.followError) flash(t('mic.flash-follow-failed', { error: f.followError }), 6000)
               else {
                 keepChatRef.current = true
-                flash('已发送 ✓', 1500)
+                flash(t('mic.flash-sent'), 1500)
               }
             }
-          } else if (d.followError) flash('转写好了但没发进会话：' + d.followError, 6000)
-          else flash('已发送 ✓', 1500)
+          } else if (d.followError) flash(t('mic.flash-follow-failed', { error: d.followError }), 6000)
+          else flash(t('mic.flash-sent'), 1500)
         } catch (e) {
-          flash('转写出错：' + (e?.message || e), 6000)
+          flash(t('mic.flash-error', { error: e?.message || e }), 6000)
         } finally {
           setBusy(false)
           // 连续对话续听：等 300ms 让上一段轨道彻底散架再开下一段（getUserMedia 紧接着重开会偶发拿不到设备）。
@@ -2002,16 +2043,16 @@ window.__ModuleLoader__.load({
               }
             }, 100)
           } catch {}
-          setStatus('录音中…')
+          setStatus(t('mic.status-recording'))
           setWakeMode(chat) // 连续态看 chat（续话段 wake=false 也算连续），别把声纹态打回单次样式
           setRecording(true)
         } catch (e) {
           if (e && e.name === 'OverconstrainedError') {
             saveDevice('')
             void refreshDevices(true) // 重新自动挑一个真实麦克风
-            flash('之前记的设备不在了，已自动重选，再点一次麦克风', 5000)
+            flash(t('mic.flash-device-lost'), 5000)
           } else {
-            flash('麦克风打不开：' + (e?.message || e), 6000)
+            flash(t('mic.flash-mic-open-failed', { error: e?.message || e }), 6000)
           }
         }
       }
@@ -2172,7 +2213,7 @@ window.__ModuleLoader__.load({
           'button',
           {
             type: 'button',
-            title: '点击说话',
+            title: t('mic.title-click'),
             onMouseDown: (e) => e.preventDefault(),
             onClick,
             style: {
@@ -2206,7 +2247,7 @@ window.__ModuleLoader__.load({
             color: recording || waveOn ? '#fbbf24' : 'inherit',
           },
         },
-        roundBtn('取消', cancel, h('span', { style: { fontSize: 14, lineHeight: 1 } }, '✕')),
+        roundBtn(t('mic.btn-cancel'), cancel, h('span', { style: { fontSize: 14, lineHeight: 1 } }, '✕')),
         // 录音中、或她正在念读都显示波形。
         recording || waveOn
           ? h(SoundWave, { amplitudeRef, style: cfg && cfg.waveStyle ? cfg.waveStyle : 'official' })
@@ -2228,17 +2269,17 @@ window.__ModuleLoader__.load({
         !busy && devices.length
           ? h(
               'select',
-              { value: deviceId, onChange: onDeviceChange, title: '输入设备', style: selStyle },
-              devices.map((d) => h('option', { key: d.deviceId, value: d.deviceId, style: { background: '#232733', color: '#e8eaed' } }, d.label || '麦克风')),
+              { value: deviceId, onChange: onDeviceChange, title: t('mic.title-input-device'), style: selStyle },
+              devices.map((d) => h('option', { key: d.deviceId, value: d.deviceId, style: { background: '#232733', color: '#e8eaed' } }, d.label || t('mic.device-fallback'))),
             )
           : null,
         recording
           ? wakeMode
-            ? roundBtn('唤醒监听中 · 说完自动发送（点此可立即发送）', onClick, earIcon, '#1a9e5c')
-            : roundBtn('停止并发送', onClick, stopIcon, '#fbbf24')
+            ? roundBtn(t('mic.title-ear-listening'), onClick, earIcon, '#1a9e5c')
+            : roundBtn(t('mic.btn-stop-send'), onClick, stopIcon, '#fbbf24')
           : busy
             ? null
-            : roundBtn('再录一次', () => void start(), micIcon),
+            : roundBtn(t('mic.btn-record-again'), () => void start(), micIcon),
       )
     }
 
@@ -2291,7 +2332,7 @@ window.__ModuleLoader__.load({
           'button',
           {
             type: 'button',
-            title: '语音选项',
+            title: t('settings.quick.title'),
             onMouseDown: (e) => e.preventDefault(),
             onClick: () => setOpen((v) => !v),
             style: {
@@ -2320,7 +2361,7 @@ window.__ModuleLoader__.load({
                   right: 0,
                   bottom: 34,
                   zIndex: 9999,
-                  minWidth: 230,
+                  minWidth: 268,
                   background: '#1b1e27',
                   border: '1px solid rgba(255,255,255,0.12)',
                   borderRadius: 10,
@@ -2330,11 +2371,49 @@ window.__ModuleLoader__.load({
                 },
                 onClick: (e) => e.stopPropagation(),
               },
-              row('唤醒词', 'wakeWordEnabled', cfg.wakeWordEnabled !== false, `说「${String(cfg.wakeWord || '雅澈')}」即可开始`, '她安静干活，不接语音'),
+              row(t('menu.voice.wake'), 'wakeWordEnabled', cfg.wakeWordEnabled !== false, t('settings.quick.wake-hint-on', { wake: String(cfg.wakeWord || t('settings.about.alt')) }), t('settings.quick.wake-hint-off')),
               h('div', { style: { height: 1, background: 'rgba(255,255,255,0.1)', margin: '4px 12px' } }),
-              row('静默执行', 'silentMode', cfg.silentMode === true, '她整只安静：念读全哑、相关设置变灰', '打开后念读相关开关全变灰（关掉即恢复）'),
+              row(t('menu.voice.silent'), 'silentMode', cfg.silentMode === true, t('settings.quick.silent-hint-on'), t('settings.quick.silent-hint-off')),
               h('div', { style: { height: 1, background: 'rgba(255,255,255,0.1)', margin: '4px 12px' } }),
-              row('念读回复', 'speakReplies', cfg.speakReplies !== false, '她回话时出声念', '关掉＝只打字不出声', !!cfg.silentMode),
+              row(t('menu.voice.speak'), 'speakReplies', cfg.speakReplies !== false, t('settings.quick.speak-hint-on'), t('settings.quick.speak-hint-off'), !!cfg.silentMode),
+              h('div', { style: { height: 1, background: 'rgba(255,255,255,0.1)', margin: '4px 12px' } }),
+              // 回复念读语言（m03781 主人：快捷面板里也该有这个选项）：与设置页 L4375 同源同路
+              // （PUT /settings 单字段 + cfgSet + loadCfg），静默执行打开时跟念读回复行一起灰。
+              h(
+                'div',
+                { style: { padding: '7px 12px', display: 'flex', flexDirection: 'column', gap: 2, opacity: cfg.silentMode ? 0.45 : 1, pointerEvents: cfg.silentMode ? 'none' : 'auto' } },
+                h(
+                  'div',
+                  { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14 } },
+                  h('span', { style: { fontSize: 13, whiteSpace: 'nowrap', flexShrink: 0 } }, t('settings.tts.row-reply-lang')),
+                  Sel({
+                    value: String(cfg.ttsReplyLang || 'auto'),
+                    disabled: !!cfg.silentMode,
+                    options: [
+                      { value: 'auto', label: t('settings.tts.lang-auto') },
+                      { value: 'zh', label: '中文' },
+                      { value: 'en', label: 'English' },
+                      { value: 'ja', label: '日本語' },
+                      { value: 'es', label: 'Español' },
+                      { value: 'fr', label: 'Français' },
+                      { value: 'de', label: 'Deutsch' },
+                      { value: 'ru', label: 'Русский' },
+                      { value: 'pt', label: 'Português' },
+                    ],
+                    onChange: (v) => {
+                      cfgSet({ ttsReplyLang: v })
+                      fetch(PREFIX + '/settings', {
+                        method: 'PUT',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ ttsReplyLang: v }),
+                      })
+                        .then(() => void loadCfg())
+                        .catch(() => {})
+                    },
+                  }),
+                ),
+                h('span', { style: { fontSize: 11, color: '#8a8f9c' } }, t('settings.tts.row-reply-lang-desc')),
+              ),
               h('div', { style: { height: 1, background: 'rgba(255,255,255,0.1)', margin: '4px 12px' } }),
               h(
                 'div',
@@ -2345,7 +2424,7 @@ window.__ModuleLoader__.load({
                     openSettings()
                   },
                 },
-                '语音设置 ›',
+                t('settings.quick.open-settings'),
               ),
             )
           : null,
@@ -2756,8 +2835,12 @@ window.__ModuleLoader__.load({
       let actLineMemo = ''
       const actHold = () => Date.now() < actHoldUntil
       // 状态档（thinking/working/success/error）配套台词：actions.json 的 thoughtLines 里随机一句，不重复上一句
+      // （台词按行号取字典键 actions.thought.<label>.<n>，与 pickLine/speakFor 同一条路）。
       const pickActLine = (label) => {
-        const arr = (((metaRef.current || {}).thoughtLines || {})[label] || []).filter((s) => typeof s === 'string' && s.trim())
+        const arr = (((metaRef.current || {}).thoughtLines || {})[label] || [])
+          .map((s, i) => ({ s, i }))
+          .filter((o) => typeof o.s === 'string' && o.s.trim())
+          .map((o) => t('actions.thought.' + label + '.' + (o.i + 1)))
         if (!arr.length) return ''
         const fresh = arr.filter((s) => s !== actLineMemo)
         actLineMemo = (fresh.length ? fresh : arr)[Math.floor(Math.random() * (fresh.length || arr.length))]
@@ -2919,7 +3002,10 @@ window.__ModuleLoader__.load({
         }
 
         const pickLine = (m, label) => {
-          const arr = ((m.thoughtLines && m.thoughtLines[label]) || []).filter((s) => typeof s === 'string' && s.trim())
+          const arr = ((m.thoughtLines && m.thoughtLines[label]) || [])
+            .map((s, i) => ({ s, i }))
+            .filter((o) => typeof o.s === 'string' && o.s.trim())
+            .map((o) => t('actions.thought.' + label + '.' + (o.i + 1)))
           if (!arr.length) return ''
           const fresh = arr.filter((s) => !recentLines.includes(s))
           const line = (fresh.length ? fresh : arr)[Math.floor(Math.random() * (fresh.length || arr.length))]
@@ -3121,7 +3207,7 @@ window.__ModuleLoader__.load({
                 // 只念一遍应答语：typewrite 内部会自己念一遍，所以开麦这条路不走 typewrite，
                 // 改成气泡直接显示 + speak 念一遍，念完（onEnd）才把麦克风交给输入框那颗麦。
                 const name = String(cfgRef.current.personaUserName || '').trim() || '主人'
-                const ack = '嗯，亲爱的' + name + '我在呢，您说'
+                const ack = t('bubble.wake-ack', { name })
                 if (cfgRef.current.micEnabled) {
                   if (cfgRef.current.bubbleEnabled) setBubble(ack)
                   const u = speak(ack, () => emitWakeToInput())
@@ -3133,7 +3219,7 @@ window.__ModuleLoader__.load({
             } else if (matchStopWord(d.text, CFG.stopWords)) {
               // 停止词（平移独立小窗 pet.js:1149 续话耳那道闸）：窗内唤醒耳也认整句
               // 停止词 → 气泡应一声并收耳；重新拨唤醒词开关才再张耳。
-              if (cfgRef.current.bubbleEnabled) bubbleOnly('对话结束 ✓') // 打字机气泡，跟输入框麦那条路一致
+              if (cfgRef.current.bubbleEnabled) bubbleOnly(t('bubble.wake-stop-end')) // 打字机气泡，跟输入框麦那条路一致
               w.armed = false
               teardown(true)
             }
@@ -3310,7 +3396,10 @@ window.__ModuleLoader__.load({
         void playRef.current(label)
         // 正在念读/正在干活/勿扰时段：动作照做但不说话，不跟语音抢轨。
         if (isSpeakBusy() || actRef.current || flyRef.current || inQuietHours(cfgRef.current.quietHours)) return
-        const lines = (spec.lines || []).filter((s) => typeof s === 'string' && s.trim())
+        const lines = (spec.lines || [])
+          .map((s, i) => ({ s, i }))
+          .filter((o) => typeof o.s === 'string' && o.s.trim())
+          .map((o) => t('actions.click.' + zone + '.' + (o.i + 1)))
         if (!lines.length) return
         const fresh = lines.filter((s) => s !== lineMemoRef.current)
         const pool = fresh.length ? fresh : lines
@@ -3323,7 +3412,10 @@ window.__ModuleLoader__.load({
       // 故意不判 flyRef：撞墙那一下正处在飞行途中，也得能喊出来（飞行中不许念由调用处自己挑时候）。
       const speakFor = (label) => {
         if (isSpeakBusy() || actRef.current || inQuietHours(cfgRef.current.quietHours)) return
-        const arr = ((metaRef.current.thoughtLines || {})[label] || []).filter((s) => typeof s === 'string' && s.trim())
+        const arr = ((metaRef.current.thoughtLines || {})[label] || [])
+            .map((s, i) => ({ s, i }))
+            .filter((o) => typeof o.s === 'string' && o.s.trim())
+            .map((o) => t('actions.thought.' + label + '.' + (o.i + 1)))
         if (!arr.length) return
         const fresh = arr.filter((s) => s !== lineMemoRef.current)
         const pool = fresh.length ? fresh : arr
@@ -3862,11 +3954,11 @@ window.__ModuleLoader__.load({
       )
     }
     const BUBBLE_COLORS = [
-      ['#222222', '黑'],
-      ['#ffffff', '白'],
-      ['#fbbf24', '金黄'],
-      ['#38bdf8', '天蓝'],
-      ['#f472b6', '粉'],
+      ['#222222', t('settings.color.black')],
+      ['#ffffff', t('settings.color.white')],
+      ['#fbbf24', t('settings.color.gold')],
+      ['#38bdf8', t('settings.color.sky')],
+      ['#f472b6', t('settings.color.pink')],
     ]
     function ColorRow(o) {
       return h(
@@ -3890,7 +3982,7 @@ window.__ModuleLoader__.load({
         // 自由调色盘：Chromium 原生取色器，色轮＋HUD 随便调；5 预设留作快速档
         h('input', {
           type: 'color',
-          title: '自由调色盘（点开发色轮，任意调）',
+          title: t('settings.color.custom-title'),
           value: /^#[0-9a-fA-F]{6}$/.test(o.value || '') ? o.value : '#ffffff',
           onChange: (e) => o.onChange(e.target.value),
           onInput: (e) => o.onChange(e.target.value),
@@ -3908,14 +4000,14 @@ window.__ModuleLoader__.load({
         const f = e.target.files && e.target.files[0]
         e.target.value = ''
         if (!f) return
-        imgStatus('图片存盘进 ~/.dsh/yache-pet/images …')
+        imgStatus(t('settings.imgpick.saving'))
         try {
           const r = await fetch(PREFIX + '/image?slot=' + encodeURIComponent(o.slot), { method: 'POST', body: f })
           const j = await r.json().catch(() => ({}))
           if (!r.ok || !j.file) throw new Error(j.error || String(r.status))
           o.onChange(j.file) // 配置里只存这个文件名，图本身不在 cordis 里
         } catch (err) {
-          imgStatus('图没存进去：' + String((err && err.message) || err))
+          imgStatus(t('settings.imgpick.failed', { error: String((err && err.message) || err) }))
         }
       }
       return h(
@@ -3928,23 +4020,24 @@ window.__ModuleLoader__.load({
             style: { ...selStyle, cursor: 'pointer', whiteSpace: 'nowrap', fontFamily: 'inherit', display: 'inline-block' },
           },
           h('input', { type: 'file', accept: 'image/*', onChange: onFile, style: { display: 'none' } }),
-          o.value ? '更换图片' : '选择图片',
+          o.value ? t('settings.imgpick.replace') : t('settings.imgpick.pick'),
         ),
         o.value
           ? h('img', { src: imgSrc(o.value), style: { width: 34, height: 34, borderRadius: 8, objectFit: o.fit === 'contain' || o.fit === 'original' ? 'contain' : 'cover', background: '#0b0e14', border: '1px solid color-mix(in srgb, currentColor 20%, transparent)', flexShrink: 0 } })
           : null,
-        o.value ? MiniBtn({ text: '移除', title: '清掉这张图', onClick: () => o.onChange('') }) : null,
+        o.value ? MiniBtn({ text: t('settings.imgpick.remove'), title: t('settings.imgpick.remove-title'), onClick: () => o.onChange('') }) : null,
       )
     }
-    const FLAGS = [
-      ['drag', '拎起来'],
-      ['release', '落下'],
-      ['throw', '扔出去'],
-      ['bounce', '屏幕碰撞'],
-      ['head', '摸头'],
-      ['body', '戳身体'],
-      ['tail', '拽尾巴'],
-      ['double', '双击'],
+    // 惰性求值：字典在 apply 里异步拉取，模块期直接 t() 会把标签冻结成裸键串。
+    const FLAGS = () => [
+      ['drag', t('settings.flag.drag')],
+      ['release', t('settings.flag.release')],
+      ['throw', t('settings.flag.throw')],
+      ['bounce', t('settings.flag.bounce')],
+      ['head', t('settings.flag.head')],
+      ['body', t('settings.flag.body')],
+      ['tail', t('settings.flag.tail')],
+      ['double', t('settings.flag.double')],
     ]
     // 扔出去、屏幕碰撞已实装：飞行帧复用现成的 dragging，不再挂待开发。
     const SOON = {}
@@ -3964,15 +4057,15 @@ window.__ModuleLoader__.load({
       const sys = (pi && pi.system) || {}
       const draft = personaDraft == null ? String(st.persona || '') : personaDraft
       const srcLine = sys.exists
-        ? '现在用系统人设：' + (sys.file || '') + '（' + (sys.chars || 0) + ' 字）。改这里＝改她全局的人设'
-        : '系统人设 ' + (sys.file || '~/.dsh/AGENT.md') + ' 是空的 → 她按模型原样说话（裸模型）'
+        ? t('settings.persona.src-system', { file: sys.file || '', chars: sys.chars || 0 })
+        : t('settings.persona.src-empty', { file: sys.file || '~/.dsh/AGENT.md' })
       const personaBlock = h(
         'div',
         { style: { padding: '11px 2px', borderBottom: '1px solid color-mix(in srgb, currentColor 8%, transparent)' } },
         h(
           'div',
           { style: { minWidth: 0 } },
-          h('div', { style: { fontSize: 13.5, fontWeight: 500 } }, '人设'),
+          h('div', { style: { fontSize: 13.5, fontWeight: 500 } }, t('settings.appearance.persona-label')),
           h('div', { style: { fontSize: 12, opacity: 0.55, marginTop: 3 } }, srcLine),
         ),
         h(
@@ -3989,50 +4082,50 @@ window.__ModuleLoader__.load({
             'div',
             { style: { display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 2 } },
             MiniBtn({
-              text: '📥 读入系统人设',
+              text: t('settings.persona.import'),
               onClick: importPersona,
-              title: '把 ' + (sys.file || '~/.dsh/AGENT.md') + ' 的内容读进左边的框（只填框，不写盘；清空了框想反悔就用它找回，改完再点保存才生效）',
+              title: t('settings.persona.import-title', { file: sys.file || '~/.dsh/AGENT.md' }),
             }),
             MiniBtn({
-              text: '💾 保存到系统人设',
+              text: t('settings.persona.save'),
               onClick: savePersona,
-              title: '把左边这份写回 ' + (sys.file || '~/.dsh/AGENT.md') + '，覆盖系统人设（点保存会先弹框让您确认；保存前自动备份，可恢复）',
+              title: t('settings.persona.save-title', { file: sys.file || '~/.dsh/AGENT.md' }),
             }),
             MiniBtn({
-              text: '↩ 恢复系统人设',
+              text: t('settings.persona.restore'),
               onClick: restorePersona,
               disabled: !sys.hasBackup,
-              title: sys.hasBackup ? '回到上次保存前的人设' : '还没有备份（保存过一次后才能恢复）',
+              title: sys.hasBackup ? t('settings.persona.restore-title') : t('settings.persona.restore-title-nobackup'),
             }),
-            h('div', { style: { fontSize: 11.5, opacity: 0.5, maxWidth: 150, lineHeight: 1.5 } }, '保存＝覆盖系统人设（所有会话都跟着变）；点保存会先弹框确认，框里为空还会提示会把人设清空'),
+            h('div', { style: { fontSize: 11.5, opacity: 0.5, maxWidth: 150, lineHeight: 1.5 } }, t('settings.persona.hint')),
           ),
         ),
       )
       return Card({
         icon: '🎨',
-        title: '桌宠外观',
+        title: t('settings.card.appearance'),
         children: [
           personaBlock,
-          Row({ label: '她的名字', desc: '插件里所有「她自称」的文案都读这一项（交流框等待时的灰字、试听台词、唤醒词默认值、主动搭话的身份句）——按你 DSH 人设里的名字填，留空=助手', children: Txt({ value: st.petName || '', w: 120, placeholder: '例：助手', onChange: (v) => set('petName', v) }) }),
-          Row({ label: '怎么称呼你', desc: '她说话时怎么叫你（语音输入时也会带上）', children: Txt({ value: st.personaUserName || '', w: 120, onChange: (v) => set('personaUserName', v) }) }),
-          Row({ label: '干活时的活动提示', desc: '她的人设话=气泡上只写「我在翻你的文件…」这种短句，具体在跑什么一律省略号，不露路径和命令 / 官方同款=「正在读文件：路径、命令」带详情。两档都只是气泡上那行灰字，不念出来', children: Sel({ value: st.activityStyle || 'persona', options: [{ value: 'persona', label: '她的人设话 + 省略号（推荐）' }, { value: 'plain', label: '官方同款（带详情）' }], onChange: (v) => set('activityStyle', v) }) }),
+          Row({ label: t('settings.appearance.petname'), desc: t('settings.appearance.petname-desc'), children: Txt({ value: st.petName || '', w: 120, placeholder: t('settings.appearance.petname-placeholder'), onChange: (v) => set('petName', v) }) }),
+          Row({ label: t('settings.appearance.username'), desc: t('settings.appearance.username-desc'), children: Txt({ value: st.personaUserName || '', w: 120, onChange: (v) => set('personaUserName', v) }) }),
+          Row({ label: t('settings.appearance.activitystyle'), desc: t('settings.appearance.activitystyle-desc'), children: Sel({ value: st.activityStyle || 'persona', options: [{ value: 'persona', label: t('settings.appearance.activitystyle-opt-persona') }, { value: 'plain', label: t('menu.opt.activity-plain') }], onChange: (v) => set('activityStyle', v) }) }),
           // 「气泡和念读用哪版文字」已搬到 TTS语音合成 卡，紧挨「念回复正文」（ 定案：这行留在外观卡
           // 里跟「念回复正文」撞名又分居两张卡，看着像重复设置）。行为一行没动，只是位置和标题变了。
-          Row({ label: '显示气泡', desc: '打字机气泡总开关', children: Switch({ value: st.bubbleEnabled !== false, onChange: (v) => set('bubbleEnabled', v) }) }),
-          Row({ label: '气泡宽度', children: Slide({ min: 160, max: 520, step: 10, value: st.bubbleWidth ?? 280, fmt: (v) => v + 'px', onChange: (v) => set('bubbleWidth', v) }) }),
-          Row({ label: '气泡高度', desc: '固定高度：念读文字在框内上滚，旧字自动消失', children: Slide({ min: 100, max: 600, step: 10, value: st.bubbleHeight ?? 240, fmt: (v) => v + 'px', onChange: (v) => set('bubbleHeight', v) }) }),
-          Row({ label: '打字机效果', desc: '逐字冒出、跟着念读走', children: Switch({ value: st.bubbleTyping !== false, onChange: (v) => set('bubbleTyping', v) }) }),
-          Row({ label: '气泡字体', desc: '本机装的字体全在这 (' + fams.length + ' 款)', children: Sel({ value: st.bubbleFontFamily || '', options: [{ value: '', label: '跟随系统' }].concat(fams.map((f) => ({ value: f, label: f }))), onChange: (v) => set('bubbleFontFamily', v) }) }),
-          Row({ label: '气泡字号', children: Slide({ min: 12, max: 28, step: 1, value: st.bubbleFontSize ?? 14, onChange: (v) => set('bubbleFontSize', v) }) }),
-          Row({ label: '气泡字重', children: Sel({ value: st.bubbleFontWeight || '500', options: [{ value: '400', label: '常规' }, { value: '500', label: '中等' }, { value: '700', label: '加粗' }], onChange: (v) => set('bubbleFontWeight', v) }) }),
-          Row({ label: '气泡内字体颜色', desc: '打字机气泡里的文字颜色（金黄 #fbbf24 是重点色）', children: ColorRow({ value: st.bubbleFontColor || '#222222', onChange: (v) => set('bubbleFontColor', v) }) }),
-          Row({ label: '气泡框颜色', desc: '打字机气泡框整体背景色（尾巴三角同色跟随）', children: ColorRow({ value: st.bubbleBgColor || '#ffffff', onChange: (v) => set('bubbleBgColor', v) }) }),
-          Row({ label: '气泡框透明', desc: '0=全透只见字，100=实心（默认 94）', children: Slide({ min: 0, max: 100, step: 1, value: st.bubbleBgOpacity ?? 94, fmt: (v) => v + '%', onChange: (v) => set('bubbleBgOpacity', v) }) }),
-          Row({ label: '桌宠大小', desc: '右键菜单「大小」与这里同步，改哪边都生效', children: Slide({ min: 0.15, max: 1.5, step: 0.05, value: st.petScale ?? 0.4, fmt: (v) => '×' + Number(v).toFixed(2), onChange: (v) => set('petScale', v) }) }),
-          Row({ label: '初始位置', desc: '改这里她就跟着换角；同一个角下拖过的位置会被记住（独立小窗与窗口内都一样）', children: Sel({ value: st.windowPosition || 'bottom-right', options: [{ value: 'bottom-right', label: '右下角' }, { value: 'bottom-left', label: '左下角' }, { value: 'top-right', label: '右上角' }, { value: 'top-left', label: '左上角' }], onChange: (v) => set('windowPosition', v) }) }),
+          Row({ label: t('menu.pet.bubble'), desc: t('settings.appearance.bubble-enabled-desc'), children: Switch({ value: st.bubbleEnabled !== false, onChange: (v) => set('bubbleEnabled', v) }) }),
+          Row({ label: t('settings.appearance.bubble-width'), children: Slide({ min: 160, max: 520, step: 10, value: st.bubbleWidth ?? 280, fmt: (v) => v + 'px', onChange: (v) => set('bubbleWidth', v) }) }),
+          Row({ label: t('settings.appearance.bubble-height'), desc: t('settings.appearance.bubble-height-desc'), children: Slide({ min: 100, max: 600, step: 10, value: st.bubbleHeight ?? 240, fmt: (v) => v + 'px', onChange: (v) => set('bubbleHeight', v) }) }),
+          Row({ label: t('settings.appearance.bubble-typing'), desc: t('settings.appearance.bubble-typing-desc'), children: Switch({ value: st.bubbleTyping !== false, onChange: (v) => set('bubbleTyping', v) }) }),
+          Row({ label: t('settings.appearance.bubble-font'), desc: t('settings.appearance.bubble-font-desc', { n: fams.length }), children: Sel({ value: st.bubbleFontFamily || '', options: [{ value: '', label: t('settings.appearance.bubble-font-follow') }].concat(fams.map((f) => ({ value: f, label: f }))), onChange: (v) => set('bubbleFontFamily', v) }) }),
+          Row({ label: t('settings.appearance.bubble-fontsize'), children: Slide({ min: 12, max: 28, step: 1, value: st.bubbleFontSize ?? 14, onChange: (v) => set('bubbleFontSize', v) }) }),
+          Row({ label: t('settings.appearance.bubble-fontweight'), children: Sel({ value: st.bubbleFontWeight || '500', options: [{ value: '400', label: t('settings.appearance.bubble-fontweight-normal') }, { value: '500', label: t('settings.appearance.bubble-fontweight-medium') }, { value: '700', label: t('settings.appearance.bubble-fontweight-bold') }], onChange: (v) => set('bubbleFontWeight', v) }) }),
+          Row({ label: t('settings.appearance.bubble-fontcolor'), desc: t('settings.appearance.bubble-fontcolor-desc'), children: ColorRow({ value: st.bubbleFontColor || '#222222', onChange: (v) => set('bubbleFontColor', v) }) }),
+          Row({ label: t('settings.appearance.bubble-bgcolor'), desc: t('settings.appearance.bubble-bgcolor-desc'), children: ColorRow({ value: st.bubbleBgColor || '#ffffff', onChange: (v) => set('bubbleBgColor', v) }) }),
+          Row({ label: t('settings.appearance.bubble-bgopacity'), desc: t('settings.appearance.bubble-bgopacity-desc'), children: Slide({ min: 0, max: 100, step: 1, value: st.bubbleBgOpacity ?? 94, fmt: (v) => v + '%', onChange: (v) => set('bubbleBgOpacity', v) }) }),
+          Row({ label: t('settings.appearance.size'), desc: t('settings.appearance.size-desc'), children: Slide({ min: 0.15, max: 1.5, step: 0.05, value: st.petScale ?? 0.4, fmt: (v) => '×' + Number(v).toFixed(2), onChange: (v) => set('petScale', v) }) }),
+          Row({ label: t('settings.appearance.position'), desc: t('settings.appearance.position-desc'), children: Sel({ value: st.windowPosition || 'bottom-right', options: [{ value: 'bottom-right', label: t('settings.appearance.position-br') }, { value: 'bottom-left', label: t('settings.appearance.position-bl') }, { value: 'top-right', label: t('settings.appearance.position-tr') }, { value: 'top-left', label: t('settings.appearance.position-tl') }], onChange: (v) => set('windowPosition', v) }) }),
           Row({
-            label: '独立窗口模式',
-            desc: '二选一的总开关：开着=助手只在独立小窗里活动（网页里这一整只彻底不挂载，念读/搭话/动作/唤醒耳全归小窗那份）；关着=她回到 DSH 窗口里，小窗自动收掉。要本机有 Electron 运行时（没有就点下面「Electron 运行时」那行一键下载）',
+            label: t('settings.appearance.window'),
+            desc: t('settings.appearance.window-desc'),
             children: [
               Switch({ value: st.desktopWindowEnabled === true, onChange: (v) => set('desktopWindowEnabled', v) }),
               // 只在「独立窗口模式＝开」时出现这两个按钮：二选一模式下临时开窗/收窗
@@ -4040,17 +4133,17 @@ window.__ModuleLoader__.load({
               ...(st.desktopWindowEnabled === true
                 ? [
                     MiniBtn({
-                      text: '重开小窗',
-                      title: '收掉再开一次（改了帧/动作词/小窗代码后用这个刷新小窗）',
+                      text: t('settings.appearance.window-reopen'),
+                      title: t('settings.appearance.window-reopen-title'),
                       onClick: async () => {
                         await fetch(PREFIX + '/desktop?op=stop', { method: 'POST' }).catch(() => {})
                         const r = await fetch(PREFIX + '/desktop?op=start', { method: 'POST' }).then((x) => x.json()).catch((x) => ({ ok: false, error: String(x) }))
-                        if (!r.ok) window.alert('开不起来：' + (r.error || '未知原因'))
+                        if (!r.ok) window.alert(t('settings.appearance.window-reopen-failed', { error: r.error || t('settings.clone.eng.not-ready-unknown') }))
                       },
                     }),
                     MiniBtn({
-                      text: '收窗并切回窗口里',
-                      title: '关掉独立小窗，同时把开关拨回关——她就回到 DSH 窗口里了',
+                      text: t('settings.appearance.window-closeback'),
+                      title: t('settings.appearance.window-closeback-title'),
                       onClick: () => {
                         fetch(PREFIX + '/desktop?op=stop', { method: 'POST' }).catch(() => {})
                         set('desktopWindowEnabled', false)
@@ -4089,23 +4182,23 @@ window.__ModuleLoader__.load({
       const exe = info ? String(info.exe || '') : ''
       const pct = dl.totalBytes ? Math.round(((dl.completedBytes || 0) / dl.totalBytes) * 100) : 0
       const mb = (n) => ((Number(n) || 0) / 1048576).toFixed(1)
-      const badge = !info ? { text: '检测中…' } : exe ? { text: '已就绪 ✓', tone: 'ok' } : downloading ? { text: '下载中 ' + pct + '%' } : dl.phase === 'error' ? { text: '下载失败' } : { text: '未安装' }
+      const badge = !info ? { text: t('settings.electron.badge-checking') } : exe ? { text: t('settings.electron.badge-ready'), tone: 'ok' } : downloading ? { text: t('settings.electron.badge-downloading', { pct }) } : dl.phase === 'error' ? { text: t('settings.electron.badge-failed') } : { text: t('settings.electron.badge-missing') }
       return Row({
-        label: 'Electron 运行时',
+        label: t('settings.electron.label'),
         badge: badge.text,
         badgeTone: badge.tone,
         desc: !info
-          ? '正在检测独立小窗运行时…'
+          ? t('settings.electron.desc-checking')
           : exe
-            ? '已就位：' + exe + ' —— 独立小窗直接可用，无需下载'
+            ? t('settings.electron.desc-ready', { exe })
             : downloading
-              ? '正在下载 Electron 运行时（' + mb(dl.completedBytes) + ' / ' + mb(dl.totalBytes) + ' MB），下完自动解压并验证…'
+              ? t('settings.electron.desc-downloading', { done: mb(dl.completedBytes), total: mb(dl.totalBytes) })
               : dl.phase === 'error'
-                ? '上次下载失败：' + (dl.error || '未知原因') + '。再点一次重试，已下载的部分会断点续传'
-                : '独立小窗需要它（约 138MB）：点「下载」走国内镜像 npmmirror、官方源备用、断点续传；下完自动解压到 ~/.dsh/electron 并验证 electron.exe 就位',
+                ? t('settings.electron.desc-failed', { error: dl.error || t('settings.clone.eng.not-ready-unknown') })
+                : t('settings.electron.desc-default'),
         children: !info || exe || downloading ? null : MiniBtn({
-          text: dl.phase === 'error' ? '重新下载' : '⬇ 下载 Electron 运行时',
-          title: '下载 Electron 43.3.0 运行时（约 138MB，国内镜像优先、官方源备用），自动解压并验证',
+          text: dl.phase === 'error' ? t('settings.electron.btn-retry') : t('settings.electron.btn-download'),
+          title: t('settings.electron.btn-title'),
           disabled: busy,
           onClick: start,
         }),
@@ -4119,42 +4212,42 @@ window.__ModuleLoader__.load({
       const aOn = st.deskAvatarEnabled === true
       return Card({
         icon: '🖥️',
-        title: '桌面外观 · 对话界面美化',
+        title: t('settings.card.desk'),
         children: [
           // ① 对话背景壁纸
-          Row({ label: '对话背景壁纸', desc: '给聊天界面垫一张图（PNG/JPG/GIF/WebP），助手垫在对话后面；GIF 会动', children: Switch({ value: wOn, onChange: (v) => set('deskWallpaperEnabled', v) }) }),
-          Row({ label: '壁纸图片', desc: '选一张图当背景（图存 ~/.dsh/yache-pet/images/，不进插件包）', disabled: !wOn, children: ImgPick({ slot: 'wallpaper', fit: st.deskWallpaperFit, value: st.deskWallpaperImage || '', label: '选一张图当聊天背景', onChange: (v) => set('deskWallpaperImage', v) }) }),
-          Row({ label: '　显示模式', desc: '铺满=裁掉多余填满窗口 / 完整=整张可见四周留边 / 原始=原尺寸居中不放大', disabled: !wOn, children: Sel({ value: st.deskWallpaperFit || 'cover', options: [{ value: 'cover', label: '铺满（裁切）' }, { value: 'contain', label: '完整（留边）' }, { value: 'original', label: '原始尺寸' }], onChange: (v) => set('deskWallpaperFit', v) }) }),
-          Row({ label: '壁纸模糊', desc: '把背景图虚化，聊天字更清楚', disabled: !wOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskWallpaperBlur ?? 0, fmt: (v) => v + 'px', onChange: (v) => set('deskWallpaperBlur', v) }) }),
-          Row({ label: '壁纸压暗', desc: '垫一层暗色，字看得更清', disabled: !wOn, children: Slide({ min: 0, max: 80, step: 5, value: st.deskWallpaperScrim ?? 20, fmt: (v) => v + '%', onChange: (v) => set('deskWallpaperScrim', v) }) }),
+          Row({ label: t('settings.desk.wallpaper'), desc: t('settings.desk.wallpaper-desc'), children: Switch({ value: wOn, onChange: (v) => set('deskWallpaperEnabled', v) }) }),
+          Row({ label: t('settings.desk.wallpaper-img'), desc: t('settings.desk.wallpaper-img-desc'), disabled: !wOn, children: ImgPick({ slot: 'wallpaper', fit: st.deskWallpaperFit, value: st.deskWallpaperImage || '', label: t('settings.desk.wallpaper-img-label'), onChange: (v) => set('deskWallpaperImage', v) }) }),
+          Row({ label: t('settings.desk.wallpaper-fit'), desc: t('settings.desk.wallpaper-fit-desc'), disabled: !wOn, children: Sel({ value: st.deskWallpaperFit || 'cover', options: [{ value: 'cover', label: t('settings.desk.wallpaper-fit-cover') }, { value: 'contain', label: t('settings.desk.wallpaper-fit-contain') }, { value: 'original', label: t('settings.desk.wallpaper-fit-original') }], onChange: (v) => set('deskWallpaperFit', v) }) }),
+          Row({ label: t('settings.desk.wallpaper-blur'), desc: t('settings.desk.wallpaper-blur-desc'), disabled: !wOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskWallpaperBlur ?? 0, fmt: (v) => v + 'px', onChange: (v) => set('deskWallpaperBlur', v) }) }),
+          Row({ label: t('settings.desk.wallpaper-scrim'), desc: t('settings.desk.wallpaper-scrim-desc'), disabled: !wOn, children: Slide({ min: 0, max: 80, step: 5, value: st.deskWallpaperScrim ?? 20, fmt: (v) => v + '%', onChange: (v) => set('deskWallpaperScrim', v) }) }),
           // ② 界面液态玻璃
-          Row({ label: '界面液态玻璃', desc: '给对话区/输入框/顶栏加毛玻璃质感（侧栏归「侧栏模糊/侧栏透明度」管）', children: Switch({ value: gOn, onChange: (v) => set('deskGlassEnabled', v) }) }),
-          Row({ label: '玻璃模糊', disabled: !gOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskGlassBlur ?? 14, fmt: (v) => v + 'px', onChange: (v) => set('deskGlassBlur', v) }) }),
-          Row({ label: '玻璃透明度', desc: '越低越透（能看见后面的壁纸）', disabled: !gOn, children: Slide({ min: 0, max: 100, step: 5, value: st.deskGlassOpacity ?? 55, fmt: (v) => v + '%', onChange: (v) => set('deskGlassOpacity', v) }) }),
-          Row({ label: '玻璃色调', desc: '毛玻璃 tint 的颜色', disabled: !gOn, children: ColorRow({ value: st.deskGlassTint || '#0a0d16', onChange: (v) => set('deskGlassTint', v) }) }),
+          Row({ label: t('settings.desk.glass'), desc: t('settings.desk.glass-desc'), children: Switch({ value: gOn, onChange: (v) => set('deskGlassEnabled', v) }) }),
+          Row({ label: t('settings.desk.glass-blur'), disabled: !gOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskGlassBlur ?? 14, fmt: (v) => v + 'px', onChange: (v) => set('deskGlassBlur', v) }) }),
+          Row({ label: t('settings.desk.glass-opacity'), desc: t('settings.desk.glass-opacity-desc'), disabled: !gOn, children: Slide({ min: 0, max: 100, step: 5, value: st.deskGlassOpacity ?? 55, fmt: (v) => v + '%', onChange: (v) => set('deskGlassOpacity', v) }) }),
+          Row({ label: t('settings.desk.glass-tint'), desc: t('settings.desk.glass-tint-desc'), disabled: !gOn, children: ColorRow({ value: st.deskGlassTint || '#0a0d16', onChange: (v) => set('deskGlassTint', v) }) }),
           // ②.5 消息 3D 磨砂
-          Row({ label: '消息 3D 磨砂', desc: '输入框、双方气泡、侧栏各自独立磨砂立体盒（跟整体玻璃独立）', children: Switch({ value: bOn, onChange: (v) => set('deskBubbleEnabled', v) }) }),
-          Row({ label: '磨砂强度', desc: '四处共用的模糊', disabled: !bOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskBubbleBlur ?? 16, fmt: (v) => v + 'px', onChange: (v) => set('deskBubbleBlur', v) }) }),
-          Row({ label: '立体深度', desc: '外投影＋内高光暗影，越大越浮起（四处共用）', disabled: !bOn, children: Slide({ min: 0, max: 30, step: 1, value: st.deskBubbleDepth ?? 14, fmt: (v) => v + 'px', onChange: (v) => set('deskBubbleDepth', v) }) }),
-          Row({ label: '高光描边', desc: '四处共用', disabled: !bOn, children: Slide({ min: 0, max: 3, step: 1, value: st.deskBubbleBorder ?? 1, fmt: (v) => v + 'px', onChange: (v) => set('deskBubbleBorder', v) }) }),
-          Row({ label: '输入框磨砂', desc: '透明深浅＋颜色', disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleComposerOpacity ?? 18, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleComposerOpacity', v) }) }),
-          Row({ label: '　输入框颜色', disabled: !bOn, children: ColorRow({ value: st.deskBubbleComposerTint || '#ffffff', onChange: (v) => set('deskBubbleComposerTint', v) }) }),
-          Row({ label: '用户气泡磨砂', desc: '你发出的气泡框', disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleMeOpacity ?? 25, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleMeOpacity', v) }) }),
-          Row({ label: '　用户气泡颜色', disabled: !bOn, children: ColorRow({ value: st.deskBubbleMeTint || '#ffffff', onChange: (v) => set('deskBubbleMeTint', v) }) }),
-          Row({ label: '助手气泡磨砂', desc: '助手回复的气泡框', disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleAiOpacity ?? 12, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleAiOpacity', v) }) }),
-          Row({ label: '　助手气泡颜色', disabled: !bOn, children: ColorRow({ value: st.deskBubbleAiTint || '#ffffff', onChange: (v) => set('deskBubbleAiTint', v) }) }),
-          Row({ label: '侧栏模糊', desc: '侧栏单独的模糊（没动过就跟磨砂强度一致）', disabled: !bOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskBubbleSideBlur ?? st.deskBubbleBlur ?? 16, fmt: (v) => v + 'px', onChange: (v) => set('deskBubbleSideBlur', v) }) }),
-          Row({ label: '侧栏透明度', desc: '越低越透（跟主聊天区拉开边界）', disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleSideOpacity ?? 30, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleSideOpacity', v) }) }),
-          Row({ label: '　侧栏颜色', disabled: !bOn, children: ColorRow({ value: st.deskBubbleSideTint || '#ffffff', onChange: (v) => set('deskBubbleSideTint', v) }) }),
-          Row({ label: '新会话按钮磨砂', desc: '左上「新会话」按钮框，立体磨砂（颜色可跟侧栏一致）', disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleNewOpacity ?? 30, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleNewOpacity', v) }) }),
-          Row({ label: '　新会话按钮颜色', disabled: !bOn, children: ColorRow({ value: st.deskBubbleNewTint || '#ffffff', onChange: (v) => set('deskBubbleNewTint', v) }) }),
+          Row({ label: t('settings.desk.frost'), desc: t('settings.desk.frost-desc'), children: Switch({ value: bOn, onChange: (v) => set('deskBubbleEnabled', v) }) }),
+          Row({ label: t('settings.desk.frost-blur'), desc: t('settings.desk.frost-blur-desc'), disabled: !bOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskBubbleBlur ?? 16, fmt: (v) => v + 'px', onChange: (v) => set('deskBubbleBlur', v) }) }),
+          Row({ label: t('settings.desk.frost-depth'), desc: t('settings.desk.frost-depth-desc'), disabled: !bOn, children: Slide({ min: 0, max: 30, step: 1, value: st.deskBubbleDepth ?? 14, fmt: (v) => v + 'px', onChange: (v) => set('deskBubbleDepth', v) }) }),
+          Row({ label: t('settings.desk.frost-border'), desc: t('settings.desk.frost-border-desc'), disabled: !bOn, children: Slide({ min: 0, max: 3, step: 1, value: st.deskBubbleBorder ?? 1, fmt: (v) => v + 'px', onChange: (v) => set('deskBubbleBorder', v) }) }),
+          Row({ label: t('settings.desk.frost-composer'), desc: t('settings.desk.frost-composer-desc'), disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleComposerOpacity ?? 18, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleComposerOpacity', v) }) }),
+          Row({ label: t('settings.desk.frost-composer-color'), disabled: !bOn, children: ColorRow({ value: st.deskBubbleComposerTint || '#ffffff', onChange: (v) => set('deskBubbleComposerTint', v) }) }),
+          Row({ label: t('settings.desk.frost-me'), desc: t('settings.desk.frost-me-desc'), disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleMeOpacity ?? 25, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleMeOpacity', v) }) }),
+          Row({ label: t('settings.desk.frost-me-color'), disabled: !bOn, children: ColorRow({ value: st.deskBubbleMeTint || '#ffffff', onChange: (v) => set('deskBubbleMeTint', v) }) }),
+          Row({ label: t('settings.desk.frost-ai'), desc: t('settings.desk.frost-ai-desc'), disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleAiOpacity ?? 12, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleAiOpacity', v) }) }),
+          Row({ label: t('settings.desk.frost-ai-color'), disabled: !bOn, children: ColorRow({ value: st.deskBubbleAiTint || '#ffffff', onChange: (v) => set('deskBubbleAiTint', v) }) }),
+          Row({ label: t('settings.desk.frost-side'), desc: t('settings.desk.frost-side-desc'), disabled: !bOn, children: Slide({ min: 0, max: 40, step: 1, value: st.deskBubbleSideBlur ?? st.deskBubbleBlur ?? 16, fmt: (v) => v + 'px', onChange: (v) => set('deskBubbleSideBlur', v) }) }),
+          Row({ label: t('settings.desk.frost-side-opacity'), desc: t('settings.desk.frost-side-opacity-desc'), disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleSideOpacity ?? 30, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleSideOpacity', v) }) }),
+          Row({ label: t('settings.desk.frost-side-color'), disabled: !bOn, children: ColorRow({ value: st.deskBubbleSideTint || '#ffffff', onChange: (v) => set('deskBubbleSideTint', v) }) }),
+          Row({ label: t('settings.desk.frost-new'), desc: t('settings.desk.frost-new-desc'), disabled: !bOn, children: Slide({ min: 0, max: 100, step: 2, value: st.deskBubbleNewOpacity ?? 30, fmt: (v) => v + '%', onChange: (v) => set('deskBubbleNewOpacity', v) }) }),
+          Row({ label: t('settings.desk.frost-new-color'), disabled: !bOn, children: ColorRow({ value: st.deskBubbleNewTint || '#ffffff', onChange: (v) => set('deskBubbleNewTint', v) }) }),
           // ③ 会话头像
-          Row({ label: '会话头像', desc: '把对话里的头像换成你自己的图', children: Switch({ value: aOn, onChange: (v) => set('deskAvatarEnabled', v) }) }),
-          Row({ label: '用户头像', desc: '你发消息时的头像', disabled: !aOn, children: ImgPick({ slot: 'avatar-me', fit: st.deskAvatarFit, value: st.deskAvatarMe || '', label: '选你的头像', onChange: (v) => set('deskAvatarMe', v) }) }),
-          Row({ label: '助手头像', desc: '助手发消息时的头像', disabled: !aOn, children: ImgPick({ slot: 'avatar-assistant', fit: st.deskAvatarFit, value: st.deskAvatarAssistant || '', label: '选助手的头像', onChange: (v) => set('deskAvatarAssistant', v) }) }),
-          Row({ label: '头像大小', disabled: !aOn, children: Slide({ min: 24, max: 64, step: 2, value: st.deskAvatarSize ?? 36, fmt: (v) => v + 'px', onChange: (v) => set('deskAvatarSize', v) }) }),
-          Row({ label: '头像圆角', desc: '0=方角 32=圆形', disabled: !aOn, children: Slide({ min: 0, max: 32, step: 2, value: st.deskAvatarRadius ?? 18, fmt: (v) => v + 'px', onChange: (v) => set('deskAvatarRadius', v) }) }),
-          Row({ label: '　头像裁剪', desc: '裁满=填满方框（竖图会裁掉上下） / 完整=整张塞进方框不变形', disabled: !aOn, children: Sel({ value: st.deskAvatarFit || 'cover', options: [{ value: 'cover', label: '裁满方框' }, { value: 'contain', label: '完整显示' }], onChange: (v) => set('deskAvatarFit', v) }) }),
+          Row({ label: t('settings.desk.avatar'), desc: t('settings.desk.avatar-desc'), children: Switch({ value: aOn, onChange: (v) => set('deskAvatarEnabled', v) }) }),
+          Row({ label: t('settings.desk.avatar-me'), desc: t('settings.desk.avatar-me-desc'), disabled: !aOn, children: ImgPick({ slot: 'avatar-me', fit: st.deskAvatarFit, value: st.deskAvatarMe || '', label: t('settings.desk.avatar-me-label'), onChange: (v) => set('deskAvatarMe', v) }) }),
+          Row({ label: t('settings.desk.avatar-ai'), desc: t('settings.desk.avatar-ai-desc'), disabled: !aOn, children: ImgPick({ slot: 'avatar-assistant', fit: st.deskAvatarFit, value: st.deskAvatarAssistant || '', label: t('settings.desk.avatar-ai-label'), onChange: (v) => set('deskAvatarAssistant', v) }) }),
+          Row({ label: t('settings.desk.avatar-size'), disabled: !aOn, children: Slide({ min: 24, max: 64, step: 2, value: st.deskAvatarSize ?? 36, fmt: (v) => v + 'px', onChange: (v) => set('deskAvatarSize', v) }) }),
+          Row({ label: t('settings.desk.avatar-radius'), desc: t('settings.desk.avatar-radius-desc'), disabled: !aOn, children: Slide({ min: 0, max: 32, step: 2, value: st.deskAvatarRadius ?? 18, fmt: (v) => v + 'px', onChange: (v) => set('deskAvatarRadius', v) }) }),
+          Row({ label: t('settings.desk.avatar-fit'), desc: t('settings.desk.avatar-fit-desc'), disabled: !aOn, children: Sel({ value: st.deskAvatarFit || 'cover', options: [{ value: 'cover', label: t('settings.desk.avatar-fit-cover') }, { value: 'contain', label: t('settings.desk.avatar-fit-contain') }], onChange: (v) => set('deskAvatarFit', v) }) }),
         ],
       })
     }
@@ -4175,20 +4268,20 @@ window.__ModuleLoader__.load({
         return () => { on = false; clearInterval(t) }
       }, [])
       const install = async () => {
-        setBusy('安装中…')
+        setBusy(t('settings.stt.busy-installing'))
         setResult('')
         try {
           const r = await fetch(PREFIX + '/stt/install', { method: 'POST' })
           const d = await r.json().catch(() => ({}))
-          if (!r.ok || d.ok === false) setResult('安装没启动：' + (d.error || 'HTTP ' + r.status))
+          if (!r.ok || d.ok === false) setResult(t('settings.stt.result-install-failed', { error: d.error || 'HTTP ' + r.status }))
         } catch (e) {
-          setResult('安装没启动：' + (e?.message || e))
+          setResult(t('settings.stt.result-install-failed', { error: e?.message || e }))
         }
         setBusy('')
       }
       const test = async () => {
         if (streamRef.current || busy) return
-        setBusy('录音中…')
+        setBusy(t('settings.stt.busy-recording'))
         setResult('')
         try {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
@@ -4204,8 +4297,8 @@ window.__ModuleLoader__.load({
           streamRef.current = null
           await done
           const blob = new Blob(chunks, { type: 'audio/webm' })
-          if (blob.size < 2000) { setResult('没录到声音：多半输入设备选错了，换个设备再试'); setBusy(''); return }
-          setBusy('转写中…')
+          if (blob.size < 2000) { setResult(t('settings.stt.result-no-audio')); setBusy(''); return }
+          setBusy(t('settings.stt.busy-transcribing'))
           const ab = await blob.arrayBuffer()
           const ac = new AudioContext({ sampleRate: 16000 })
           const decoded = await ac.decodeAudioData(ab)
@@ -4214,11 +4307,11 @@ window.__ModuleLoader__.load({
           ac.close()
           const r = await fetch(PREFIX + '/transcribe?raw=1', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: wav })
           const d = await r.json().catch(() => ({}))
-          if (!r.ok) setResult('转写失败：' + (d.error || 'HTTP ' + r.status))
-          else if (!d.text) setResult('转写为空：多半录的是静音，对着麦克风说句话再试')
-          else setResult('识别到：' + d.text + ' ✓ 转写通了')
+          if (!r.ok) setResult(t('settings.stt.result-transcribe-failed', { error: d.error || 'HTTP ' + r.status }))
+          else if (!d.text) setResult(t('settings.stt.result-empty'))
+          else setResult(t('settings.stt.result-ok', { text: d.text }))
         } catch (e) {
-          setResult('测试出错：' + (e?.message || e))
+          setResult(t('settings.stt.result-error', { error: e?.message || e }))
           if (streamRef.current) { streamRef.current.getTracks().forEach((t) => t.stop()); streamRef.current = null }
         } finally {
           setBusy('')
@@ -4233,29 +4326,29 @@ window.__ModuleLoader__.load({
       const noService = phase === 'no-service'
       const pct = downloading && info.totalBytes ? Math.round((info.completedBytes / info.totalBytes) * 100) : 0
       const mb = (n) => (n / 1048576).toFixed(1)
-      const badge = ok ? { text: '已就绪 ✓', tone: 'ok' } : downloading ? { text: '下载中 ' + pct + '%' } : failed ? { text: '安装失败' } : noService ? { text: '未启用' } : info ? { text: '未安装' } : { text: '检测中…' }
+      const badge = ok ? { text: t('settings.stt.badge-ready'), tone: 'ok' } : downloading ? { text: t('settings.stt.badge-downloading', { pct }) } : failed ? { text: t('settings.stt.badge-failed') } : noService ? { text: t('settings.stt.badge-disabled') } : info ? { text: t('settings.stt.badge-missing') } : { text: t('settings.stt.badge-checking') }
       return [
         Row({
-          label: '转写状态',
+          label: t('settings.stt.row-status'),
           badge: badge.text,
           badgeTone: badge.tone,
           desc: downloading
-            ? '正在下载 SenseVoice 模型（' + mb(info.completedBytes) + ' / ' + mb(info.totalBytes) + ' MB），下完自动就绪'
+            ? t('settings.stt.desc-downloading', { done: mb(info.completedBytes), total: mb(info.totalBytes) })
             : ok
-              ? 'SenseVoice 已就绪，本机离线跑（DSH 转写只有 CPU，无 GPU 选项）'
+              ? t('settings.stt.desc-ready')
               : failed
-                ? '安装失败：' + (info.message || '未知原因') + '，可再点一次安装重试'
+                ? t('settings.stt.desc-failed', { error: info.message || t('settings.clone.eng.not-ready-unknown') })
                 : noService
-                  ? (info.missing || 'DSH 的「语音输入」没启用：去 DSH 设置 →「实验性插件」→ 打开「语音输入」') + '。打开后由它自己装依赖和模型，我们只负责用现成的'
+                  ? t('settings.stt.desc-no-service', { missing: info.missing || t('settings.stt.desc-no-service-default') })
                   : info
-                    ? 'SenseVoice 转写模型还没下载，下面一键装（走 DSH 官方源）'
-                    : '正在检测转写模型…',
+                    ? t('settings.stt.desc-not-downloaded')
+                    : t('settings.stt.desc-checking'),
         }),
-        !ok && !downloading && !noService ? Row({ label: '一键安装', desc: '点一下让 DSH 自动下载并校验模型（走 DSH 官方源，本机离线跑）', children: MiniBtn({ text: busy === '安装中…' ? '已触发，看上面进度…' : '安装 SenseVoice 模型', disabled: !!busy, onClick: install }) }) : null,
+        !ok && !downloading && !noService ? Row({ label: t('settings.stt.row-install'), desc: t('settings.stt.row-install-desc'), children: MiniBtn({ text: busy === t('settings.stt.busy-installing') ? t('settings.stt.btn-install-busy') : t('settings.stt.btn-install'), disabled: !!busy, onClick: install }) }) : null,
         // 服务没挂载时 prepare() 根本没处调，按钮不出现，改成指路一行（去 DSH 实验性插件里开「语音输入」）。
-        noService ? Row({ label: '怎么开', desc: 'DSH 设置 →「实验性插件」→ 打开「语音输入」，SenseVoice 的依赖和模型都由它自己下载；开完回到这个面板，上面的灯会自己翻绿' }) : null,
-        ok ? Row({ label: '转写测试', desc: '录 3 秒说句话，验证转写通不通（不会发进会话）', children: MiniBtn({ text: busy ? busy : '录一段测试', disabled: !!busy, onClick: test }) }) : null,
-        result ? Row({ label: '测试结果', desc: result }) : null,
+        noService ? Row({ label: t('settings.stt.row-howto'), desc: t('settings.stt.row-howto-desc') }) : null,
+        ok ? Row({ label: t('settings.stt.row-test'), desc: t('settings.stt.row-test-desc'), children: MiniBtn({ text: busy ? busy : t('settings.stt.btn-test'), disabled: !!busy, onClick: test }) }) : null,
+        result ? Row({ label: t('settings.stt.row-result'), desc: result }) : null,
       ].filter(Boolean)
     }
     // TTS 语音合成面板：保留两个开关，其余字段照 Hermes——当前音色/引擎实际使用/推荐/空闲显存/量化档位/计算后端 + 保存合成配置按钮。
@@ -4285,12 +4378,12 @@ window.__ModuleLoader__.load({
       const save = () => {
         if (!dirty || busy) return
         setBusy(true)
-        setNote('保存中…')
+        setNote(t('settings.status.saving'))
         set('ttsQuant', quant)
         set('ttsDevice', device)
         if (temp !== String(st.ttsTemperature ?? 0.3)) set('ttsTemperature', Number(temp))
         if (resident !== resNow()) set('ttsResidentSec', Number(resident))
-        setTimeout(() => { setBusy(false); setNote('已保存 ✓ 引擎下次念读生效') }, 700)
+        setTimeout(() => { setBusy(false); setNote(t('settings.tts.note-saved')) }, 700)
       }
       const rec = ts && ts.recommend
       const hasNv = !!(ts && ts.hasNvidia)
@@ -4298,46 +4391,48 @@ window.__ModuleLoader__.load({
       // 「引擎实际使用」把档位/后端 + 温度和常驻一起显示（/tts/status 回显的是真会下发给引擎的值，
       // 用户改完不用猜到底吃进去没有）
       const selected = [(ts && ts.selected) || 'auto',
-        ts && ts.temperature != null ? '温度 ' + ts.temperature : '',
-        ts && ts.residentSec != null ? '常驻 ' + ts.residentSec + 's' : ''].filter(Boolean).join(' · ')
+        ts && ts.temperature != null ? t('settings.tts.selected-temp', { temp: ts.temperature }) : '',
+        ts && ts.residentSec != null ? t('settings.tts.selected-resident', { sec: ts.residentSec }) : ''].filter(Boolean).join(' · ')
       const voiceName = ts ? String(ts.voice || ts.defaultVoice || '').trim() : ''
       const vt = String((ts && ts.variant) || st.ttsVoiceVariant || 'base').split('|')[0]
       const curVoice = vt === 'customvoice'
-        ? (String(st.ttsSpeaker || '').trim() ? '内置音色 · ' + String(st.ttsSpeaker).trim() : '（未选内置音色）')
+        ? (String(st.ttsSpeaker || '').trim() ? t('settings.tts.cur-speaker', { name: String(st.ttsSpeaker).trim() }) : t('settings.tts.cur-speaker-none'))
         : vt === 'voicedesign'
-          ? (String(st.ttsInstruct || '').trim() ? '设计嗓 · ' + String(st.ttsInstruct).trim() : '（未填声音描述）')
-          : (voiceName ? '克隆音色 · ' + voiceName : '系统嗓（浏览器占位）')
+          ? (String(st.ttsInstruct || '').trim() ? t('settings.tts.cur-design', { text: String(st.ttsInstruct).trim() }) : t('settings.tts.cur-design-none'))
+          : (voiceName ? t('settings.tts.cur-clone', { name: voiceName }) : t('settings.tts.cur-system'))
       // 静默执行总闸（m01914 定案）：打开＝念读相关开关/档位全变灰（数值保留、关掉恢复）
       const si = st.silentMode === true
       return Card({
         icon: '🔊',
-        title: 'TTS语音合成',
+        title: t('settings.tts.card-title'),
         children: [
-          Row({ label: '静默执行', desc: '总闸：打开＝她整只安静——念读链路全哑，下面念读相关的开关和档位全部变灰（数值保留、关掉即恢复）；唤醒词和打字不受影响', children: Switch({ value: si, onChange: (v) => set('silentMode', v) }) }),
-          Row({ label: '启用念读', desc: '总开关；关掉=只打字不出声', disabled: si, children: Switch({ value: st.ttsEnabled !== false, disabled: si, onChange: (v) => set('ttsEnabled', v) }) }),
-          Row({ label: '念回复正文', desc: '她回话时出声念（关掉＝只打字不出声；气泡上写哪版文字仍由下面那行定）', disabled: si, children: Switch({ value: st.speakReplies !== false, disabled: si, onChange: (v) => set('speakReplies', v) }) }),
+          Row({ label: t('settings.quick.silent'), desc: t('settings.tts.row-silent-desc'), children: Switch({ value: si, onChange: (v) => set('silentMode', v) }) }),
+          Row({ label: t('settings.tts.row-enable'), desc: t('settings.tts.row-enable-desc'), disabled: si, children: Switch({ value: st.ttsEnabled !== false, disabled: si, onChange: (v) => set('ttsEnabled', v) }) }),
+          Row({ label: t('settings.tts.row-replies'), desc: t('settings.tts.row-replies-desc'), disabled: si, children: Switch({ value: st.speakReplies !== false, disabled: si, onChange: (v) => set('speakReplies', v) }) }),
+          // 回复念读语言（m03543 定案）：显式选择优先、auto 兜底界面语言；与桌宠菜单 voice.lang 同一配置键联动。
+          Row({ label: t('settings.tts.row-reply-lang'), desc: t('settings.tts.row-reply-lang-desc'), disabled: si, children: Sel({ value: String(st.ttsReplyLang || 'auto'), disabled: si, options: [{ value: 'auto', label: t('settings.tts.lang-auto') }, { value: 'zh', label: '中文' }, { value: 'en', label: 'English' }, { value: 'ja', label: '日本語' }, { value: 'es', label: 'Español' }, { value: 'fr', label: 'Français' }, { value: 'de', label: 'Deutsch' }, { value: 'ru', label: 'Русский' }, { value: 'pt', label: 'Português' }], onChange: (v) => set('ttsReplyLang', v) }) }),
           // 原来在「桌宠外观」卡里叫「回复怎么念给你听」，跟这卡的「念回复正文」撞名， 定案搬过来并改名。
-          Row({ label: '气泡和念读用哪版文字', desc: '（推荐「气泡只写人设话」）「都用官方原文」＝气泡和耳朵都照用户发给我的原文，字跟音逐字同步；「气泡只写人设话」＝聊天框照旧看官方长答案，气泡和耳朵只走用人设浓缩的那一段（字跟这段音逐字走；转述最多等 8 秒，超时或拿不到模型就照原文）。不管上面「念回复正文」开没开，气泡写什么由这里定；转述多花一次 LLM、走会话同款模型，官方会话日志永远不动', disabled: si, children: Sel({ value: st.replyPersonaMode || 'speak', disabled: si, options: [{ value: 'official', label: '都用官方原文' }, { value: 'speak', label: '气泡只写人设话（推荐）' }], onChange: (v) => set('replyPersonaMode', v) }) }),
+          Row({ label: t('settings.tts.row-persona-mode'), desc: t('settings.tts.row-persona-mode-desc'), disabled: si, children: Sel({ value: st.replyPersonaMode || 'speak', disabled: si, options: [{ value: 'official', label: t('settings.tts.row-persona-mode-official') }, { value: 'speak', label: t('settings.tts.row-persona-mode-speak') }], onChange: (v) => set('replyPersonaMode', v) }) }),
           // 汇报详细度：把「照原样压短」升级成「她思考后汇报 + 给建议」，这里选长度骨架。
-          Row({ label: '汇报详细度', desc: '她消化完那段答复后念多长（只在「气泡只写人设话」下生效）。「只汇报」＝挑重点三句，最快；「汇报＋建议」＝推荐，她判断完还会加一行「建议：」告诉用户下一步该做什么；「汇报＋建议＋风险」＝最全，慢一点。三档都是同一次模型调用，不会多花一轮；她念前会先想一会儿，所以越全等得越久（最多 20 秒），来不及就照原文念', disabled: si, children: Sel({ value: st.speakBriefDetail || 'standard', disabled: si, options: [{ value: 'brief', label: '只汇报（最快）' }, { value: 'standard', label: '汇报＋建议（推荐）' }, { value: 'expanded', label: '汇报＋建议＋风险（最全）' }], onChange: (v) => set('speakBriefDetail', v) }) }),
-          Row({ label: '桌宠念读带声纹', desc: '她念读时，聊天输入框里那条声纹也跟着她的嘴动（跟录音共用同一条波，样式照下面「录音声纹样式」）。她的声音是真从合成音频里量出来的，回落系统嗓时按字数走柔和伪波；关掉＝只有录音时才出波。开关即时生效，不用重启', disabled: si, children: Switch({ value: st.speakWave !== false, disabled: si, onChange: (v) => set('speakWave', v) }) }),
-          Row({ label: '念读语速', desc: '她念得多快（推荐 1.00×＝原速）：拖动即时生效、不用点保存，音调不会变高变低。觉得她念太快就拖到 0.90×，想快点听完拖到 1.20×', disabled: si, children: Slide({ min: 0.6, max: 1.5, step: 0.05, value: Number(st.ttsSpeed ?? 1), fmt: (v) => Number(v).toFixed(2) + '×', disabled: si, onChange: (v) => set('ttsSpeed', v) }) }),
+          Row({ label: t('settings.tts.row-detail'), desc: t('settings.tts.row-detail-desc'), disabled: si, children: Sel({ value: st.speakBriefDetail || 'standard', disabled: si, options: [{ value: 'brief', label: t('settings.tts.row-detail-brief') }, { value: 'standard', label: t('settings.tts.row-detail-standard') }, { value: 'expanded', label: t('settings.tts.row-detail-expanded') }], onChange: (v) => set('speakBriefDetail', v) }) }),
+          Row({ label: t('settings.tts.row-wave'), desc: t('settings.tts.row-wave-desc'), disabled: si, children: Switch({ value: st.speakWave !== false, disabled: si, onChange: (v) => set('speakWave', v) }) }),
+          Row({ label: t('settings.tts.row-speed'), desc: t('settings.tts.row-speed-desc'), disabled: si, children: Slide({ min: 0.6, max: 1.5, step: 0.05, value: Number(st.ttsSpeed ?? 1), fmt: (v) => Number(v).toFixed(2) + '×', disabled: si, onChange: (v) => set('ttsSpeed', v) }) }),
           // 正文晚点亮：
           // 拖动即时生效（volatile，跟「念读语速」同一挂法：set → loadCfg → cfgListeners 推新值 → 当场认领/交还）。
-          Row({ label: '交流框正文晚几秒出现', desc: '实验项（推荐先用 0）：显存紧张时她念读要比正文晚几秒，正文太早出现就跟念读脱节。拖到 N 秒＝她答完后正文压 N 秒才亮出来，跟桌宠念读对齐；0＝立即出现、完全不接管。拖动即时生效不用重启。注意：接管期间这条气泡由桌宠插件绘制（代码块和表格比官方朴素），工具执行过程仍实时可见；改回 0 立刻交还官方渲染', children: Slide({ min: 0, max: 30, step: 1, value: Math.round(Number(st.replyRevealDelaySec ?? 0)), disabled: si, fmt: (v) => (Math.round(Number(v)) <= 0 ? '不延时' : Math.round(Number(v)) + ' 秒'), onChange: (v) => set('replyRevealDelaySec', Math.round(Number(v))) }), disabled: si }),
-          Row({ label: '当前音色', desc: curVoice }),
-          Row({ label: '引擎实际使用', desc: selected }),
-          rec ? Row({ label: '推荐（按当前音色+空闲显存）', desc: rec.text, title: rec.reason }) : null,
-          Row({ label: '空闲显存', desc: hasNv ? (freeVram != null ? freeVram + ' MiB' : '—') : '无 NVIDIA 显卡（CPU 模式）' }),
-          Row({ label: '量化档位', desc: '音质和显存的取舍（推荐：空闲显存 2.5G 以上选「高画质 Q8_0」，不够就选「省显存 Q4_K_M」，拿不准选「智能」让引擎按当前显存自己挑）。选完点下面「保存合成配置」，引擎下次念读生效', disabled: si, children: Sel({ value: quant, disabled: si, options: [{ value: 'auto', label: '智能（按空闲显存自动选）' }, { value: 'q8_0', label: '高画质 · Q8_0' }, { value: 'q4_k_m', label: '省显存 · Q4_K_M' }], onChange: (v) => setQuant(v) }) }),
-          Row({ label: '计算后端', desc: '用哪块算力合成（推荐「自动」：有 NVIDIA 显卡就走 GPU，速度最快）。「GPU（CUDA）」只对 N 卡有效；「CPU」慢好几倍，但把显存全让给别的应用。选完点下面「保存合成配置」', disabled: si, children: Sel({ value: device, disabled: si, options: [{ value: 'auto', label: '自动（GPU 优先）' }, { value: 'cuda', label: 'GPU（CUDA）' }, { value: 'cpu', label: 'CPU' }], onChange: (v) => setDevice(v) }) }),
+          Row({ label: t('settings.tts.row-reveal'), desc: t('settings.tts.row-reveal-desc'), children: Slide({ min: 0, max: 30, step: 1, value: Math.round(Number(st.replyRevealDelaySec ?? 0)), disabled: si, fmt: (v) => (Math.round(Number(v)) <= 0 ? t('settings.tts.row-reveal-none') : t('settings.tts.row-reveal-sec', { n: Math.round(Number(v)) })), onChange: (v) => set('replyRevealDelaySec', Math.round(Number(v))) }), disabled: si }),
+          Row({ label: t('settings.tts.row-current'), desc: curVoice }),
+          Row({ label: t('settings.tts.row-selected'), desc: selected }),
+          rec ? Row({ label: t('settings.tts.row-recommend'), desc: rec.text, title: rec.reason }) : null,
+          Row({ label: t('settings.tts.row-vram'), desc: hasNv ? (freeVram != null ? freeVram + ' MiB' : '—') : t('settings.tts.vram-nogpu') }),
+          Row({ label: t('settings.tts.row-quant'), desc: t('settings.tts.row-quant-desc'), disabled: si, children: Sel({ value: quant, disabled: si, options: [{ value: 'auto', label: t('settings.tts.quant-auto') }, { value: 'q8_0', label: t('settings.tts.quant-q8') }, { value: 'q4_k_m', label: t('settings.tts.quant-q4') }], onChange: (v) => setQuant(v) }) }),
+          Row({ label: t('settings.tts.row-device'), desc: t('settings.tts.row-device-desc'), disabled: si, children: Sel({ value: device, disabled: si, options: [{ value: 'auto', label: t('settings.tts.device-auto') }, { value: 'cuda', label: t('settings.tts.device-cuda') }, { value: 'cpu', label: t('settings.tts.device-cpu') }], onChange: (v) => setDevice(v) }) }),
           // 语速行不放这里：它是 volatile 即时生效项，跟上面两个开关挨在一起更顺手（见「念回复正文」下面那行）；
           // 下面三项（量化档/计算后端/念读稳定度/模型常驻）都要等新引擎进程，共用那颗「保存合成配置」按钮。
-          Row({ label: '念读稳定度', desc: '嗓子稳不稳（推荐 0.3＝引擎默认）：调小＝音色几乎不飘但语调偏平，调大＝更活泼但容易一句换一个音色（听着像别人在念）。选完点下面「保存合成配置」', disabled: si, children: Sel({ value: temp, disabled: si, options: [{ value: '0.15', label: '最稳 · 0.15' }, { value: '0.2', label: '偏稳 · 0.2' }, { value: '0.3', label: '推荐 · 0.3（引擎默认）' }, { value: '0.45', label: '活泼 · 0.45' }], onChange: (v) => setTemp(v) }) }),
-          Row({ label: '模型常驻', desc: '念完一句后模型在显存里等多久再放手。选「即时退（0 秒）」＝每句念完当场退显存、绝不跟本地大模型抢资源，代价是隔一会儿再念要先重载 3~6 秒；选长的＝随叫随到，代价是显存一直占着（高画质档约 1.5G）。 定的两档新选项都在这儿。选完点下面「保存合成配置」', disabled: si, children: Sel({ value: resident, disabled: si, options: [{ value: '0', label: '即时退 · 0 秒（念完当场退显存）' }, { value: '15', label: '极省 · 15 秒' }, { value: '60', label: '省显存 · 60 秒' }, { value: '300', label: '推荐 · 300 秒' }, { value: '600', label: '十分钟 · 600 秒' }, { value: '1800', label: '半小时 · 1800 秒' }], onChange: (v) => setResident(v) }) }),
+          Row({ label: t('settings.tts.row-temp'), desc: t('settings.tts.row-temp-desc'), disabled: si, children: Sel({ value: temp, disabled: si, options: [{ value: '0.15', label: t('settings.tts.temp-015') }, { value: '0.2', label: t('settings.tts.temp-02') }, { value: '0.3', label: t('settings.tts.temp-03') }, { value: '0.45', label: t('settings.tts.temp-045') }], onChange: (v) => setTemp(v) }) }),
+          Row({ label: t('settings.tts.row-resident'), desc: t('settings.tts.row-resident-desc'), disabled: si, children: Sel({ value: resident, disabled: si, options: [{ value: '0', label: t('settings.tts.resident-0') }, { value: '15', label: t('settings.tts.resident-15') }, { value: '60', label: t('settings.tts.resident-60') }, { value: '300', label: t('settings.tts.resident-300') }, { value: '600', label: t('settings.tts.resident-600') }, { value: '1800', label: t('settings.tts.resident-1800') }], onChange: (v) => setResident(v) }) }),
           Row({ label: '', children: [
-            MiniBtn({ text: busy ? '保存中…' : '保存合成配置', disabled: busy || !dirty, onClick: save }),
-            dirty && !busy ? h('span', { style: { fontSize: 11, color: '#fbbf24' } }, '有改动未保存') : null,
+            MiniBtn({ text: busy ? t('settings.tts.btn-saving') : t('settings.tts.btn-save'), disabled: busy || !dirty, onClick: save }),
+            dirty && !busy ? h('span', { style: { fontSize: 11, color: '#fbbf24' } }, t('settings.tts.dirty')) : null,
             note ? h('span', { style: { fontSize: 11, opacity: 0.7 } }, note) : null,
           ].filter(Boolean) }),
         ].filter(Boolean),
@@ -4359,11 +4454,11 @@ window.__ModuleLoader__.load({
         return () => { on = false; clearInterval(t) }
       }, [])
       const lamps = [
-        { ok: !!(ts && ts.pipOk), name: '依赖环境', hint: '缺 python 依赖和 TTS 语音模型', sub: 'clone' },
-        (() => { const vt = String((ts && ts.variant) || st.ttsVoiceVariant || 'base').split('|')[0]; const ok = vt === 'customvoice' ? !!String(st.ttsSpeaker || '').trim() : vt === 'voicedesign' ? !!String(st.ttsInstruct || '').trim() : !!(ts && (ts.voices || []).length > 0 && ts.defaultVoice); const hint = vt === 'customvoice' ? '还没选内置音色（去克隆页选 CustomVoice 挑一个）' : vt === 'voicedesign' ? '还没填声音描述（去克隆页选 VoiceDesign 写描述）' : '还没建音色 / 没设默认音色'; return { ok, name: '语音克隆', hint, sub: 'clone' } })(),
-        { ok: !!(ts && ts.verified), name: 'TTS 念读', hint: '当前音色还没试听成功出声（去克隆页选变体+音色，点试听出声后才亮）', sub: 'tts' },
-        { ok: st.wakeWordEnabled !== false && String(st.wakeWord || '').trim() !== '', name: '唤醒词', hint: '唤醒没开 / 唤醒词为空', sub: 'wake' },
-        { ok: !!(stt && stt.ok), name: 'STT 转写', hint: stt ? stt.missing || 'SenseVoice 转写没就绪' : '检测中…', sub: 'stt' },
+        { ok: !!(ts && ts.pipOk), name: t('settings.doctor.lamp-deps'), hint: t('settings.doctor.hint-deps'), sub: 'clone' },
+        (() => { const vt = String((ts && ts.variant) || st.ttsVoiceVariant || 'base').split('|')[0]; const ok = vt === 'customvoice' ? !!String(st.ttsSpeaker || '').trim() : vt === 'voicedesign' ? !!String(st.ttsInstruct || '').trim() : !!(ts && (ts.voices || []).length > 0 && ts.defaultVoice); const hint = vt === 'customvoice' ? t('settings.doctor.hint-speaker') : vt === 'voicedesign' ? t('settings.doctor.hint-design') : t('settings.doctor.hint-voice'); return { ok, name: t('settings.doctor.lamp-clone'), hint, sub: 'clone' } })(),
+        { ok: !!(ts && ts.verified), name: t('settings.doctor.lamp-tts'), hint: t('settings.doctor.hint-tts'), sub: 'tts' },
+        { ok: st.wakeWordEnabled !== false && String(st.wakeWord || '').trim() !== '', name: t('settings.quick.wake'), hint: t('settings.doctor.hint-wake'), sub: 'wake' },
+        { ok: !!(stt && stt.ok), name: t('settings.doctor.lamp-stt'), hint: stt ? stt.missing || t('settings.doctor.hint-stt') : t('settings.stt.badge-checking'), sub: 'stt' },
       ]
       const lampRow = (L) =>
         h(
@@ -4373,30 +4468,30 @@ window.__ModuleLoader__.load({
             ? h('span', { style: { width: 11, height: 11, borderRadius: '50%', background: '#16a34a', boxShadow: '0 0 7px rgba(22,163,74,.7)', flexShrink: 0 } })
             : h('span', { style: { color: '#dc3c3c', fontSize: 14, lineHeight: 1, width: 14, textAlign: 'center', flexShrink: 0 } }, '❌'),
           h('span', { style: { fontSize: 13, fontWeight: 600 } }, L.name),
-          h('span', { style: { flex: 1, minWidth: 0, fontSize: 12, opacity: L.ok ? 0.5 : 0.7, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, L.ok ? '已就绪' : L.hint),
+          h('span', { style: { flex: 1, minWidth: 0, fontSize: 12, opacity: L.ok ? 0.5 : 0.7, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, L.ok ? t('settings.doctor.ok') : L.hint),
           L.ok
             ? null
             : h(
                 'button',
                 { onClick: () => setSub && setSub(L.sub), style: { padding: '3px 10px', borderRadius: 7, fontSize: 12, cursor: 'pointer', fontFamily: 'inherit', border: '1px solid #fbbf24', background: 'transparent', color: 'inherit', flexShrink: 0 } },
-                '去处理',
+                t('settings.doctor.fix'),
               ),
         )
       return h(
         'div',
         { style: { border: '1px solid rgba(127,127,127,.28)', borderRadius: 12, padding: '10px 14px', margin: '2px 0 12px' } },
-        h('div', { style: { fontSize: 13.5, fontWeight: 700, padding: '2px 0 4px' } }, '🩺 环境体检'),
+        h('div', { style: { fontSize: 13.5, fontWeight: 700, padding: '2px 0 4px' } }, t('settings.doctor.title')),
         lamps.map(lampRow),
       )
     }
 
     // 01-26 03:12 改版：声音页 = 一张「声音」卡，卡内再分 4 个子页签：
     // 语音克隆 / TTS语音合成 / 唤醒词 / STT语音转写。子页签样式仿一级 TABS 胶囊。
-    const VOICE_SUBS = [
-      ['clone', '🧬 语音克隆'],
-      ['tts', '🔊 TTS语音合成'],
-      ['wake', '📢 唤醒词'],
-      ['stt', '🎙️ STT语音转写'],
+    const VOICE_SUBS = () => [
+      ['clone', t('settings.voice.sub.clone')],
+      ['tts', t('settings.voice.sub.tts')],
+      ['wake', t('settings.voice.sub.wake')],
+      ['stt', t('settings.voice.sub.stt')],
     ]
     // 签名对齐调用处 CARDS[tab](st, set, upd, checkUpdate, fonts, voiceSub, setVoiceSub, pi)：
     // 03:12 那版写成 (st, set, sub, setSub)，结果 sub 收到的是 upd、setSub 收到的是 checkUpdate
@@ -4421,38 +4516,38 @@ window.__ModuleLoader__.load({
         try {
           const r = await fetch(PREFIX + '/pinyin/install', { method: 'POST' })
           const d = await r.json().catch(() => ({}))
-          if (!r.ok || d.ok === false) setResult('下载失败：' + (d.error || 'HTTP ' + r.status))
-          else if (d.loaded) setResult('✓ 下载完成，谐音识别已生效（无需重启）')
-          else setResult('✓ 已下载；重启 DSH 后谐音识别生效')
+          if (!r.ok || d.ok === false) setResult(t('settings.pinyin.result-failed', { error: d.error || 'HTTP ' + r.status }))
+          else if (d.loaded) setResult(t('settings.pinyin.result-loaded'))
+          else setResult(t('settings.pinyin.result-restart'))
           setInfo((p) => ({ ...(p || {}), installed: true, loaded: !!d.loaded }))
         } catch (e) {
-          setResult('下载失败：' + (e?.message || e))
+          setResult(t('settings.pinyin.result-failed', { error: e?.message || e }))
         }
         setBusy(false)
       }
       const installed = !!(info && info.installed)
       const loaded = !!(info && info.loaded)
-      const badge = installed ? (loaded ? { text: '已下载 ✓', tone: 'ok' } : { text: '已下载·待重启' }) : { text: '未下载' }
+      const badge = installed ? (loaded ? { text: t('settings.pinyin.badge-ready'), tone: 'ok' } : { text: t('settings.pinyin.badge-restart') }) : { text: t('settings.pinyin.badge-missing') }
       return [
         Row({
-          label: '谐音拼音库',
+          label: t('settings.pinyin.row'),
           badge: badge.text,
           badgeTone: badge.tone,
           desc: installed
             ? loaded
-              ? 'pinyin-pro 已就绪：唤醒词被听成同音/近音别字也能认出来（上面「唤醒词变体」仍可选填）。'
-              : 'pinyin-pro 已下载，重启 DSH 后谐音识别生效。'
-            : '可选依赖：下载后，唤醒词被转写引擎听成同音/近音别字也能凭读音认出来。不下载也完全不影响——只认上面「唤醒词」和「唤醒词变体」里填的字面词。',
+              ? t('settings.pinyin.desc-ready-loaded')
+              : t('settings.pinyin.desc-downloaded')
+            : t('settings.pinyin.desc-default'),
         }),
         Row({
           label: ' ',
           children: MiniBtn({
-            text: busy ? '下载中…' : installed ? '重新下载' : '下载谐音拼音库',
+            text: busy ? t('settings.pinyin.btn-busy') : installed ? t('settings.pinyin.btn-retry') : t('settings.pinyin.btn-download'),
             disabled: busy,
             onClick: install,
           }),
         }),
-        result ? Row({ label: '结果', desc: result }) : null,
+        result ? Row({ label: t('settings.pinyin.row-result'), desc: result }) : null,
       ].filter(Boolean)
     }
 
@@ -4464,22 +4559,22 @@ window.__ModuleLoader__.load({
         wake: () =>
           Card({
             icon: '📢',
-            title: '唤醒词',
+            title: t('settings.doctor.lamp-wake'),
             children: [
-              Row({ label: '启用唤醒', desc: '她平时安静干活，听到「唤醒词+话」才接话；说完静音自动发送，之后收麦还是继续聊看下面「对话模式」', children: Switch({ value: st.wakeWordEnabled !== false, onChange: (v) => set('wakeWordEnabled', v) }) }),
-              Row({ label: '唤醒词', badge: String(st.wakeWord || '').trim() ? '已生效 ✓' : '未填=不听唤', badgeTone: String(st.wakeWord || '').trim() ? 'ok' : 'warn', desc: '自己填一个词，不跟人设里的名字联动；句首或停顿后整词命中才算喊她（谐音用下面「唤醒词变体」补），留空=不听唤。失焦或回车保存', children: TxtCommit({ value: st.wakeWord || '', w: 120, placeholder: '', onChange: (v) => set('wakeWord', v) }) }),
-              Row({ label: '唤醒词变体', badge: '已生效 ✓', badgeTone: 'ok', desc: '转写引擎常把唤醒词听成谐音（同音/近音的别字），把能接受的别名用逗号填进来，听到任何一个都算喊她；留空=只认主词。失焦或回车保存', children: TxtCommit({ value: st.wakeWordVariants || '', w: 200, placeholder: '逗号分隔，填能接受的谐音别名', onChange: (v) => set('wakeWordVariants', v) }) }),
+              Row({ label: t('settings.wake.row-enable'), desc: t('settings.wake.row-enable-desc'), children: Switch({ value: st.wakeWordEnabled !== false, onChange: (v) => set('wakeWordEnabled', v) }) }),
+              Row({ label: t('settings.wake.title'), badge: String(st.wakeWord || '').trim() ? t('settings.wake.badge-on') : t('settings.wake.badge-empty'), badgeTone: String(st.wakeWord || '').trim() ? 'ok' : 'warn', desc: t('settings.wake.row-word-desc'), children: TxtCommit({ value: st.wakeWord || '', w: 120, placeholder: '', onChange: (v) => set('wakeWord', v) }) }),
+              Row({ label: t('settings.wake.row-variants'), badge: t('settings.wake.badge-on'), badgeTone: 'ok', desc: t('settings.wake.row-variants-desc'), children: TxtCommit({ value: st.wakeWordVariants || '', w: 200, placeholder: t('settings.wake.variants-placeholder'), onChange: (v) => set('wakeWordVariants', v) }) }),
               h(PinyinInstallRow, {}),
               // 唤醒后会话模式
               Row({
-                label: '对话模式',
-                badge: '即时生效 ✓',
+                label: t('menu.voice.mode'),
+                badge: t('settings.wake.badge-instant'),
                 badgeTone: 'ok',
-                desc: '两种互斥：说完即关=现在这样，喊醒说一句转写完就收麦；停止词才关=连续对话，麦克风一直开着你一句她一句，说出停止词才收',
+                desc: t('settings.wake.row-mode-desc'),
                 children: h(
                   'div',
                   { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
-                  [['once', '说完即关'], ['chat', '停止词才关']].map(([k, n]) =>
+                  [['once', t('menu.mode.once')], ['chat', t('menu.mode.chat')]].map(([k, n]) =>
                     h(
                       'button',
                       {
@@ -4503,26 +4598,26 @@ window.__ModuleLoader__.load({
                 ),
               }),
               st.wakeMode === 'chat' &&
-                Row({ label: '对话停止词', desc: '整句一字不差跟词一样才收麦（多个词用逗号分隔；句里顺带提及不会误停）。留空=没有口令，靠下面闲置超时或手动点停收麦。失焦或回车保存', children: TxtCommit({ value: st.stopWords || '', w: 300, placeholder: '例：结束对话', onChange: (v) => set('stopWords', v) }) }),
+                Row({ label: t('settings.wake.row-stop'), desc: t('settings.wake.row-stop-desc'), children: TxtCommit({ value: st.stopWords || '', w: 300, placeholder: t('settings.wake.stop-placeholder'), onChange: (v) => set('stopWords', v) }) }),
               st.wakeMode === 'chat' &&
-                Row({ label: '对话闲置超时（秒）', desc: '对话里这么久没听到你的声音自动收麦回唤醒耳。默认 30；填 0＝不计时，一直听到您说停止词才关。失焦或回车保存', children: TxtCommit({ value: String(st.chatIdleSec ?? 30), w: 70, num: true, onChange: (n) => set('chatIdleSec', Number.isFinite(n) && n >= 0 ? n : 30) }) }),
-              Row({ label: '唤醒引擎', badge: '本机复用 ✓ 零下载', badgeTone: 'ok', desc: '借转写同款 SenseVoice 判词，不下载模型；中英文按唤醒词文字自动判', children: Sel({ value: 'sensevoice', options: [{ value: 'sensevoice', label: 'SenseVoice 判词（当前）' }, { value: 'sherpa-kws', label: 'sherpa KWS 引擎（预留）' }], onChange: () => {} }) }),
-              Row({ label: '防误触发', desc: '句里顺带提到唤醒词不算（词必须出现在句首或停顿后）；触发后 8 秒冷却；她念读和你手动录音时自动让位' }),
-              Row({ label: '唤醒灵敏度', desc: '多小的声音算「开始说话」。数字越小轻声也能叫醒，越大越不易被噪音误触发。默认 0.004，嫌误触发就调大（如 0.012）。失焦或回车保存', children: TxtCommit({ value: String(st.wakeVadLevel ?? 0.004), w: 70, num: true, onChange: (n) => set('wakeVadLevel', n > 0 ? n : 0.004) }) }),
+                Row({ label: t('settings.wake.row-idle'), desc: t('settings.wake.row-idle-desc'), children: TxtCommit({ value: String(st.chatIdleSec ?? 30), w: 70, num: true, onChange: (n) => set('chatIdleSec', Number.isFinite(n) && n >= 0 ? n : 30) }) }),
+              Row({ label: t('settings.wake.row-engine'), badge: t('settings.wake.badge-engine'), badgeTone: 'ok', desc: t('settings.wake.row-engine-desc'), children: Sel({ value: 'sensevoice', options: [{ value: 'sensevoice', label: t('settings.wake.engine-opt-sensevoice') }, { value: 'sherpa-kws', label: t('settings.wake.engine-opt-sherpa') }], onChange: () => {} }) }),
+              Row({ label: t('settings.wake.row-antifalse'), desc: t('settings.wake.row-antifalse-desc') }),
+              Row({ label: t('settings.wake.row-sens'), desc: t('settings.wake.row-sens-desc'), children: TxtCommit({ value: String(st.wakeVadLevel ?? 0.004), w: 70, num: true, onChange: (n) => set('wakeVadLevel', n > 0 ? n : 0.004) }) }),
             ],
           }),
         stt: () =>
           Card({
             icon: '🎙️',
-            title: 'STT语音转写',
+            title: t('settings.sttcard.title'),
             children: [
-              Row({ label: '这些计时管谁', desc: '下面的「单次录音上限 / 说完自动发送 / 没声自动停」同时管两个入口：①输入框旁的麦克风（点着说话）；②唤醒词后的自动对话（「说完即关」里“说完”的判定就是「说完自动发送」）。改一处，两边都生效' }),
-              Row({ label: '输入框麦克风', desc: '输入框旁的麦克风按钮', children: Switch({ value: st.micEnabled !== false, onChange: (v) => set('micEnabled', v) }) }),
-              Row({ label: '转写引擎', desc: '借 DSH 自带 SenseVoice，本机离线跑', children: Sel({ value: st.sttEngine || 'sensevoice', options: [{ value: 'sensevoice', label: 'SenseVoice' }], onChange: (v) => set('sttEngine', v) }) }),
-              Row({ label: '单次录音上限（秒）', desc: '录满自动停并发送。默认 60；官方转写硬顶 4MB／120 秒，填超过 120 也按 120 走', children: Txt({ value: String(st.vadMaxSec ?? 60), w: 70, onChange: (v) => { const n = parseInt(String(v).replace(/\D/g, ''), 10); set('vadMaxSec', n > 0 ? Math.min(n, 120) : 60) } }) }),
-              Row({ label: '说完自动发送（秒）', desc: '说过话后再安静这么久自动停并发送。默认 3，中间停顿多调到 5', children: Txt({ value: String(st.vadSilenceSec ?? 3), w: 70, onChange: (v) => { const n = parseInt(String(v).replace(/\D/g, ''), 10); set('vadSilenceSec', n > 0 ? n : 3) } }) }),
-              Row({ label: '没声自动停（秒）', desc: '开录后一直没出声这么久自动停（防误点）。默认 8', children: Txt({ value: String(st.vadNovoiceSec ?? 8), w: 70, onChange: (v) => { const n = parseInt(String(v).replace(/\D/g, ''), 10); set('vadNovoiceSec', n > 0 ? n : 8) } }) }),
-              Row({ label: '录音声纹样式', desc: '点麦克风录音时输入框那条波形长啥样。选一个保存，录音框里立刻变身，无需重启 DSH 或刷新页面', children: Sel({ value: st.waveStyle || 'official', options: [{ value: 'official', label: '官方柱状（默认）' }, { value: 'mirror', label: '镜像双向波 · 正负镜像发光曲线' }, { value: 'smooth', label: '平滑曲线波 · 上下对称流动曲线' }, { value: 'ripple', label: '点阵涟漪 · 同心行波点阵' }, { value: 'spectrum', label: '频谱能量墙 · 密集频谱柱' }, { value: 'aurora', label: '极光粒子带 · 半透明丝带＋漂浮光点' }], onChange: (v) => set('waveStyle', v) }) }),
+              Row({ label: t('settings.sttcard.row-timers'), desc: t('settings.sttcard.row-timers-desc') }),
+              Row({ label: t('settings.sttcard.row-mic'), desc: t('settings.sttcard.row-mic-desc'), children: Switch({ value: st.micEnabled !== false, onChange: (v) => set('micEnabled', v) }) }),
+              Row({ label: t('settings.sttcard.row-engine'), desc: t('settings.sttcard.row-engine-desc'), children: Sel({ value: st.sttEngine || 'sensevoice', options: [{ value: 'sensevoice', label: 'SenseVoice' }], onChange: (v) => set('sttEngine', v) }) }),
+              Row({ label: t('settings.sttcard.row-max'), desc: t('settings.sttcard.row-max-desc'), children: Txt({ value: String(st.vadMaxSec ?? 60), w: 70, onChange: (v) => { const n = parseInt(String(v).replace(/\D/g, ''), 10); set('vadMaxSec', n > 0 ? Math.min(n, 120) : 60) } }) }),
+              Row({ label: t('settings.sttcard.row-silence'), desc: t('settings.sttcard.row-silence-desc'), children: Txt({ value: String(st.vadSilenceSec ?? 3), w: 70, onChange: (v) => { const n = parseInt(String(v).replace(/\D/g, ''), 10); set('vadSilenceSec', n > 0 ? n : 3) } }) }),
+              Row({ label: t('settings.sttcard.row-novoice'), desc: t('settings.sttcard.row-novoice-desc'), children: Txt({ value: String(st.vadNovoiceSec ?? 8), w: 70, onChange: (v) => { const n = parseInt(String(v).replace(/\D/g, ''), 10); set('vadNovoiceSec', n > 0 ? n : 8) } }) }),
+              Row({ label: t('settings.sttcard.row-wave'), desc: t('settings.sttcard.row-wave-desc'), children: Sel({ value: st.waveStyle || 'official', options: [{ value: 'official', label: t('settings.sttcard.wave-official') }, { value: 'mirror', label: t('settings.sttcard.wave-mirror') }, { value: 'smooth', label: t('settings.sttcard.wave-smooth') }, { value: 'ripple', label: t('settings.sttcard.wave-ripple') }, { value: 'spectrum', label: t('settings.sttcard.wave-spectrum') }, { value: 'aurora', label: t('settings.sttcard.wave-aurora') }], onChange: (v) => set('waveStyle', v) }) }),
               h(SttPanel, { st }),
             ],
           }),
@@ -4530,13 +4625,13 @@ window.__ModuleLoader__.load({
       return [
         Card({
           icon: '🎤',
-          title: '声音',
+          title: t('settings.card.voice'),
           children: [
             h(VoiceDoctor, { st, setSub }),
             h(
               'div',
               { style: { display: 'flex', gap: 8, flexWrap: 'wrap', padding: '2px 0 10px' } },
-              VOICE_SUBS.map(([k, n]) =>
+              VOICE_SUBS().map(([k, n]) =>
                 h(
                   'button',
                   {
@@ -4569,22 +4664,22 @@ window.__ModuleLoader__.load({
       const setFlag = (k) => set('interactionFlags', (flags.includes(k) ? flags.filter((x) => x !== k) : [...flags, k]).join(','))
       return Card({
         icon: '🎈',
-        title: '行为引擎',
-        badge: '待机小动作 + 主动搭话 + 鼠标互动已生效',
+        title: t('menu.behavior.engine'),
+        badge: t('settings.card.behavior-badge'),
         children: [
-          Row({ label: '启用行为引擎', desc: '她自己在桌面上小动作、主动搭话的总开关（关掉两样都不动）', children: Switch({ value: st.behaviorEngineEnabled !== false, onChange: (v) => set('behaviorEngineEnabled', v) }) }),
+          Row({ label: t('settings.behavior.row-enable'), desc: t('settings.behavior.row-enable-desc'), children: Switch({ value: st.behaviorEngineEnabled !== false, onChange: (v) => set('behaviorEngineEnabled', v) }) }),
           Row({
-            label: '鼠标互动',
-            desc: '勾哪项就有哪种反应。扔出去、屏幕碰撞这两项帧素材还没做，先灰着不能勾',
+            label: t('settings.behavior.row-flags'),
+            desc: t('settings.behavior.row-flags-desc'),
             children: h(
               'div',
               { style: { display: 'flex', flexWrap: 'wrap', gap: '6px 14px', justifyContent: 'flex-end' } },
-              FLAGS.map(([k, n]) =>
+              FLAGS().map(([k, n]) =>
                 h(
                   'label',
                   {
                     key: k,
-                    title: SOON[k] ? '帧素材还没做，敬请期待' : '',
+                    title: SOON[k] ? t('settings.behavior.flag-soon-title') : '',
                     style: {
                       display: 'flex',
                       alignItems: 'center',
@@ -4606,78 +4701,78 @@ window.__ModuleLoader__.load({
               ),
             ),
           }),
-          Row({ label: '待机活跃度', desc: '她闲着自己动弹的频率（伸懒腰、玩魔方这类小动作）：安静 45-90 秒 / 标准 25-45 秒 / 活泼 12-22 秒一个；**关闭＝彻底不做待机小动作**（只留呼吸帧，鼠标互动、干活汇报、主动搭话不受影响）', children: Sel({ value: st.activityLevel || 'normal', options: [{ value: 'calm', label: '安静' }, { value: 'normal', label: '标准' }, { value: 'lively', label: '活泼' }, { value: 'off', label: '关闭' }], onChange: (v) => set('activityLevel', v) }) }),
-          Row({ label: '动作说出想法', desc: '做动作那一瞬同步念出她此刻在想什么（词写在包内 assets\\actions.json，照您的人设改词就行）；关掉只剩动作不出声', children: Switch({ value: st.idleSpeakLines !== false, onChange: (v) => set('idleSpeakLines', v) }) }),
-          Row({ label: '勿扰时段', desc: '如 23:00-08:00，留空=全天不勿扰；这期间她不主动搭话（支持跨零点，写 23:00-08:00 这种就对）', children: Txt({ value: st.quietHours || '', w: 140, placeholder: '23:00-08:00', onChange: (v) => set('quietHours', v) }) }),
-          Row({ label: '主动搭话冷却', children: Slide({ min: 10, max: 600, step: 10, value: st.proactiveCooldownSec ?? 120, fmt: (v) => v + 's', onChange: (v) => set('proactiveCooldownSec', v) }) }),
-          Row({ label: '空闲才搭话', desc: '多久没动静她才主动搭一句（秒）。推荐 180＝3 分钟；设小了搭得勤，设大了清净', children: Slide({ min: 30, max: 1800, step: 30, value: Math.min(1800, Math.max(30, Number(st.proactiveIdleSec) || 180)), fmt: (v) => Math.round(v) + ' 秒', onChange: (v) => set('proactiveIdleSec', v) }) }),
-          Row({ label: '念主动搭话', desc: '她主动搭那句要不要出声（关掉＝只出气泡不出声）。你开着录音转写时她一句都不搭', disabled: st.silentMode === true, children: Switch({ value: st.speakProactive !== false, disabled: st.silentMode === true, onChange: (v) => set('speakProactive', v) }) }),
-          Row({ label: '碎碎念', desc: '她主动搭话的台词就是这里现编的（一句约 30 字，很省）；关掉后她不再自己找话搭', children: Switch({ value: st.llmLinesEnabled !== false, onChange: (v) => set('llmLinesEnabled', v) }) }),
-          Row({ label: '台词预算/小时', children: Slide({ min: 1, max: 30, step: 1, value: st.llmLineBudgetPerHour ?? 6, onChange: (v) => set('llmLineBudgetPerHour', v) }) }),
-          Row({ label: '输出预算保底', desc: '她每说一句话，模型可用的说话额度下限（大致按字数算）。有的模型会先在心里打一大段草稿，把额度烧光、正文一个字不剩——这个保底保证额度永远够她把话说出来，对任何引擎都生效；不打草稿的模型也不会因此多说什么。推荐 4096', children: Slide({ min: 128, max: 32000, step: 128, value: Math.min(32000, Math.max(128, Number(st.llmMaxTokens) || 4096)), fmt: (v) => v + ' 字', onChange: (v) => set('llmMaxTokens', v) }) }),
-          Row({ label: '别思考提示', desc: '有些模型会先在心里想一大段再开口（慢、还占字数）。这一项决定要不要提醒它「别多想，直接说」。自动判断＝先试一次，引擎听话就一直提醒（推荐，不用管）；总是提醒＝确定引擎吃这一套；不提醒＝引擎遇到这句话会出错时才用。不管选哪个，上面的输出预算保底都兜底，不会吐空', children: Sel({ value: String(st.llmEffortHint || 'auto'), options: [{ value: 'auto', label: '自动判断（推荐）' }, { value: 'on', label: '总是提醒它别多想' }, { value: 'off', label: '不提醒，让它自己想' }], onChange: (v) => set('llmEffortHint', v) }) }),
+          Row({ label: t('menu.behavior.level'), desc: t('settings.behavior.row-level-desc'), children: Sel({ value: st.activityLevel || 'normal', options: [{ value: 'calm', label: t('settings.behavior.level-calm') }, { value: 'normal', label: t('settings.behavior.level-normal') }, { value: 'lively', label: t('settings.behavior.level-lively') }, { value: 'off', label: t('common.close') }], onChange: (v) => set('activityLevel', v) }) }),
+          Row({ label: t('settings.behavior.row-idlespeak'), desc: t('settings.behavior.row-idlespeak-desc'), children: Switch({ value: st.idleSpeakLines !== false, onChange: (v) => set('idleSpeakLines', v) }) }),
+          Row({ label: t('settings.behavior.row-quiet'), desc: t('settings.behavior.row-quiet-desc'), children: Txt({ value: st.quietHours || '', w: 140, placeholder: t('settings.behavior.quiet-placeholder'), onChange: (v) => set('quietHours', v) }) }),
+          Row({ label: t('settings.behavior.row-cooldown'), children: Slide({ min: 10, max: 600, step: 10, value: st.proactiveCooldownSec ?? 120, fmt: (v) => v + 's', onChange: (v) => set('proactiveCooldownSec', v) }) }),
+          Row({ label: t('settings.behavior.row-idle'), desc: t('settings.behavior.row-idle-desc'), children: Slide({ min: 30, max: 1800, step: 30, value: Math.min(1800, Math.max(30, Number(st.proactiveIdleSec) || 180)), fmt: (v) => t('settings.behavior.idle-fmt', { n: Math.round(v) }), onChange: (v) => set('proactiveIdleSec', v) }) }),
+          Row({ label: t('settings.behavior.row-speakproactive'), desc: t('settings.behavior.row-speakproactive-desc'), disabled: st.silentMode === true, children: Switch({ value: st.speakProactive !== false, disabled: st.silentMode === true, onChange: (v) => set('speakProactive', v) }) }),
+          Row({ label: t('menu.behavior.llm-lines'), desc: t('settings.behavior.row-llm-desc'), children: Switch({ value: st.llmLinesEnabled !== false, onChange: (v) => set('llmLinesEnabled', v) }) }),
+          Row({ label: t('settings.behavior.row-budget'), children: Slide({ min: 1, max: 30, step: 1, value: st.llmLineBudgetPerHour ?? 6, onChange: (v) => set('llmLineBudgetPerHour', v) }) }),
+          Row({ label: t('settings.behavior.row-maxtokens'), desc: t('settings.behavior.row-maxtokens-desc'), children: Slide({ min: 128, max: 32000, step: 128, value: Math.min(32000, Math.max(128, Number(st.llmMaxTokens) || 4096)), fmt: (v) => t('settings.behavior.maxtokens-fmt', { n: v }), onChange: (v) => set('llmMaxTokens', v) }) }),
+          Row({ label: t('settings.behavior.row-effort'), desc: t('settings.behavior.row-effort-desc'), children: Sel({ value: String(st.llmEffortHint || 'auto'), options: [{ value: 'auto', label: t('settings.behavior.effort-auto') }, { value: 'on', label: t('settings.behavior.effort-on') }, { value: 'off', label: t('settings.behavior.effort-off') }], onChange: (v) => set('llmEffortHint', v) }) }),
         ],
       })
     }
     function MoreCard(st, set, _upd, _checkUpdate, _fonts, _voiceSub, _setVoiceSub, _pi, _personaDraft, _setPersonaDraft, _importPersona, _savePersona, _restorePersona, pullBalance) {
       return Card({
         icon: '🔧',
-        title: '扩展功能',
+        title: t('settings.card.more'),
         children: [
           Row({
-            label: '天气城市',
-            desc: '手填城市名（例「北京」），县城名也行，实测都认；留空=不播报天气',
-            children: Txt({ value: st.weatherCity || '', w: 120, placeholder: '例：北京', onChange: (v) => set('weatherCity', v) }),
+            label: t('settings.more.row-city'),
+            desc: t('settings.more.row-city-desc'),
+            children: Txt({ value: st.weatherCity || '', w: 120, placeholder: t('settings.more.city-placeholder'), onChange: (v) => set('weatherCity', v) }),
           }),
           Row({
-            label: '播报间隔',
-            desc: '每隔多久在主动搭话里播一次天气+关心话；勿扰时段内自动跳过，离线到点安静不播',
+            label: t('settings.more.row-interval'),
+            desc: t('settings.more.row-interval-desc'),
             children: Sel({
               value: String(st.weatherIntervalMin ?? 180),
               options: [
-                { value: '0', label: '关闭' },
-                { value: '60', label: '每 1 小时' },
-                { value: '120', label: '每 2 小时' },
-                { value: '180', label: '每 3 小时（默认）' },
-                { value: '240', label: '每 4 小时' },
-                { value: '360', label: '每 6 小时' },
+                { value: '0', label: t('settings.behavior.level-off') },
+                { value: '60', label: t('settings.more.interval-60') },
+                { value: '120', label: t('settings.more.interval-120') },
+                { value: '180', label: t('settings.more.interval-180') },
+                { value: '240', label: t('settings.more.interval-240') },
+                { value: '360', label: t('settings.more.interval-360') },
               ],
               onChange: (v) => set('weatherIntervalMin', Number(v)),
             }),
           }),
           // 当前余额一行（m00822）：开面板先亮 host 缓存的最近数字；「立即查」现拉后只就地改这行，不弹气泡不念。
           Row({
-            label: '当前余额',
-            desc: st.hasDeepseekKey === false ? '本机没检测到 DEEPSEEK_API_KEY，查不了余额' : (st.balanceText || '还没查过——点右边「立即查」拉一次官方余额'),
+            label: t('settings.more.row-balance'),
+            desc: st.hasDeepseekKey === false ? t('settings.more.row-balance-desc-nokey') : (st.balanceText || t('settings.more.row-balance-desc-never')),
             disabled: st.hasDeepseekKey === false,
-            children: MiniBtn({ text: '立即查', disabled: st.hasDeepseekKey === false, onClick: pullBalance }),
+            children: MiniBtn({ text: t('settings.more.btn-balance-now'), disabled: st.hasDeepseekKey === false, onClick: pullBalance }),
           }),
           Row({
-            label: '余额播报',
-            desc: '到点在主动搭话里报一次 DeepSeek 官方余额（读本机凭据里的 DEEPSEEK_API_KEY）；低于 2 元会提醒充值，没钥匙/断网就安静跳过' + (st.hasDeepseekKey === false ? '。⚠ 本机没检测到 DEEPSEEK_API_KEY，这项暂时用不了——配好钥匙后重开本面板即解禁' : ''),
+            label: t('menu.more.balance'),
+            desc: t('settings.more.row-balance-broadcast-desc') + (st.hasDeepseekKey === false ? t('settings.more.row-balance-broadcast-desc-nokey') : ''),
             disabled: st.hasDeepseekKey === false,
             children: Switch({ value: st.balanceEnabled === true, onChange: (v) => set('balanceEnabled', v), disabled: st.hasDeepseekKey === false }),
           }),
           Row({
-            label: '余额间隔',
-            desc: '每隔多久播一次余额；勿扰时段内自动跳过，到点撞上她正在念读会排队等',
+            label: t('settings.more.row-balance-interval'),
+            desc: t('settings.more.row-balance-interval-desc'),
             disabled: st.hasDeepseekKey === false,
             children: Sel({
               value: String(st.balanceIntervalMin ?? 360),
               options: [
-                { value: '60', label: '每 1 小时' },
-                { value: '180', label: '每 3 小时' },
-                { value: '360', label: '每 6 小时（默认）' },
-                { value: '720', label: '每 12 小时' },
-                { value: '1440', label: '每天' },
+                { value: '60', label: t('settings.more.binterval-60') },
+                { value: '180', label: t('settings.more.binterval-180') },
+                { value: '360', label: t('settings.more.binterval-360') },
+                { value: '720', label: t('settings.more.binterval-720') },
+                { value: '1440', label: t('settings.more.binterval-1440') },
               ],
               onChange: (v) => set('balanceIntervalMin', Number(v)),
               disabled: st.hasDeepseekKey === false,
             }),
           }),
           Row({
-            label: '含子代理会话',
-            desc: '她派出去的小家伙（子代理）说的话只出现在交流框，**绝不进桌宠的打字机气泡、也不念**。关掉＝小家伙的消息完全交给官方渲染；打开＝由插件按上面「正文晚几秒出现」的节奏一起延时点亮。实测当前 DSH 只把主会话事件喂给插件，所以这两档今天看到的画面一样，是宿主哪天转发子代理事件时的护栏',
+            label: t('menu.more.subagents'),
+            desc: t('settings.more.row-subagents-desc'),
             children: Switch({ value: st.includeSubagents === true, onChange: (v) => set('includeSubagents', v) }),
           }),
         ],
@@ -4694,38 +4789,38 @@ window.__ModuleLoader__.load({
           h('span', {}, ok ? '✅' : '🧭'),
           h('span', { style: { opacity: ok ? 0.9 : 0.6 } }, t),
         )
-      let updMsg = h('span', { style: { fontSize: 12.5, opacity: 0.55 } }, '还没检查过')
-      if (upd && upd.checking) updMsg = h('span', { style: { fontSize: 12.5, opacity: 0.7 } }, '检查中…')
-      else if (upd && upd.hasUpdate) updMsg = h('span', { style: { fontSize: 12.5, color: '#fbbf24', fontWeight: 600, cursor: 'pointer' }, title: '点此去下载新版本', onClick: () => window.open(upd.url || (REPO_URL ? REPO_URL + '/releases/latest' : ''), '_blank') }, '发现新版本 v' + upd.latest + (upd.notes ? ' · ' + upd.notes : '') + ' ⬇')
-      else if (upd && upd.latest) updMsg = h('span', { style: { fontSize: 12.5, color: '#16a34a' } }, '已是最新版本 v' + upd.current)
-      else if (upd) updMsg = h('span', { style: { fontSize: 12.5, opacity: 0.55 } }, upd.note || '更新源未发布')
+      let updMsg = h('span', { style: { fontSize: 12.5, opacity: 0.55 } }, t('settings.about.upd-never'))
+      if (upd && upd.checking) updMsg = h('span', { style: { fontSize: 12.5, opacity: 0.7 } }, t('settings.about.upd-checking'))
+      else if (upd && upd.hasUpdate) updMsg = h('span', { style: { fontSize: 12.5, color: '#fbbf24', fontWeight: 600, cursor: 'pointer' }, title: t('settings.about.upd-open-title'), onClick: () => window.open(upd.url || (REPO_URL ? REPO_URL + '/releases/latest' : ''), '_blank') }, t('settings.about.upd-found', { v: upd.latest }) + (upd.notes ? ' · ' + upd.notes : '') + ' ⬇')
+      else if (upd && upd.latest) updMsg = h('span', { style: { fontSize: 12.5, color: '#16a34a' } }, t('settings.about.upd-current', { v: upd.current }))
+      else if (upd) updMsg = h('span', { style: { fontSize: 12.5, opacity: 0.55 } }, upd.note || t('settings.about.upd-source-missing'))
       return Card({
         icon: 'ℹ️',
-        title: '关于',
+        title: t('settings.card.about'),
         children: [
           h(
             'div',
             { style: { display: 'flex', gap: 10, alignItems: 'center', padding: '2px 0 10px' } },
             h('img', {
             src: PREFIX + '/icon',
-            alt: '雅澈',
+            alt: t('settings.about.alt'),
             style: { width: 40, height: 40, borderRadius: 10, objectFit: 'contain', border: '0.5px solid rgba(255,255,255,0.12)', flexShrink: 0 },
           }),
             h(
               'div',
               {},
-              h('div', { style: { fontSize: 15, fontWeight: 600 } }, '雅澈·本地语音桌宠 dsh-yache-pet'),
-              h('div', { style: { fontSize: 12.5, opacity: 0.6, marginTop: 2 } }, 'v' + (st._version || '0.1.0') + ' · 作者 LuuMoss · MIT 许可 · 跑在 DeepSeek Harness 里的语音桌面伴侣'),
+              h('div', { style: { fontSize: 15, fontWeight: 600 } }, t('settings.about.name')),
+              h('div', { style: { fontSize: 12.5, opacity: 0.6, marginTop: 2 } }, t('settings.about.meta', { v: st._version || '0.1.0' })),
             ),
           ),
-          h('div', { style: { fontSize: 13, fontWeight: 600, padding: '6px 0 4px' } }, '它能做什么'),
-          feat('麦克风说话 → 静音自动发送，离线 SenseVoice 转写'),
-          feat('回复进打字机气泡 + 出声念读，干活时报「正在检索…」活动标题'),
-          feat('拖拽 / 右键菜单 / 大小档位 / 位置记忆，气泡字体随心配'),
-          feat('语音克隆念读（Qwen3-TTS）', false),
-          feat('喊唤醒词唤醒它（中英文唤醒词）', false),
-          feat('拎起来扔出去——撞墙回弹的物理互动', false),
-          h('div', { style: { fontSize: 12.5, opacity: 0.8, lineHeight: 1.7, padding: '10px 0 0' } }, '每一条建议都会让它更聪明一点。如果您用着满意，恳请到 GitHub 点亮一颗星星 ⭐ ——您的一份助力，就是作者持续更新的最大动力！'),
+          h('div', { style: { fontSize: 13, fontWeight: 600, padding: '6px 0 4px' } }, t('settings.about.section')),
+          feat(t('settings.about.feat1')),
+          feat(t('settings.about.feat2')),
+          feat(t('settings.about.feat3')),
+          feat(t('settings.about.feat4'), false),
+          feat(t('settings.about.feat5'), false),
+          feat(t('settings.about.feat6'), false),
+          h('div', { style: { fontSize: 12.5, opacity: 0.8, lineHeight: 1.7, padding: '10px 0 0' } }, t('settings.about.star-appeal')),
           h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', padding: '14px 0 2px' } },
             h(
               'button',
@@ -4733,27 +4828,27 @@ window.__ModuleLoader__.load({
                 onClick: () => checkUpdate(),
                 style: { padding: '7px 18px', borderRadius: 10, fontSize: 13.5, cursor: 'pointer', fontFamily: 'inherit', border: 'none', background: ACCENT, color: '#fff' },
               },
-              '检查更新',
+              t('settings.about.btn-check'),
             ),
             h(
               'button',
               {
                 // 仓库发布后把 REPO_URL 填上就能点；现在先摆着。
-                title: REPO_URL || 'GitHub 仓库还没发布，发布后可直接点',
+                title: REPO_URL || t('settings.about.star-title-missing'),
                 style: { padding: '7px 18px', borderRadius: 10, fontSize: 13.5, cursor: REPO_URL ? 'pointer' : 'default', fontFamily: 'inherit', border: '1px solid #fbbf24', background: 'transparent', color: '#fbbf24', opacity: REPO_URL ? 1 : 0.6 },
                 onClick: () => { if (REPO_URL) window.open(REPO_URL, '_blank') },
               },
-              '⭐ GitHub 点亮星星',
+              t('settings.about.btn-star'),
             ),
             updMsg,
           ),
-          h('div', { style: { fontSize: 11.5, opacity: 0.45, paddingTop: 6 } }, '更新只访问 GitHub 公开版本页，不带任何本机信息。'),
+          h('div', { style: { fontSize: 11.5, opacity: 0.45, paddingTop: 6 } }, t('settings.about.update-note')),
           h(
             'div',
             { style: { fontSize: 12, opacity: 0.7, lineHeight: 1.7, paddingTop: 14, borderTop: '1px solid rgba(128,128,128,0.18)', marginTop: 12 } },
-            h('div', { style: { fontWeight: 600, marginBottom: 4 } }, '致谢'),
-            h('div', {}, '帧美术与动作层复用自社区「大肥鱼」桌宠（上游 PC2005-cloud/dsh-pet，经 zhing99-hash 分发，均 MIT 开源）——没有它们的精彩创作，它只是个没有表情的贴纸，衷心感谢原作者的慷慨开源。'),
-            h('div', { style: { marginTop: 4 } }, '语音链路则站在 SenseVoice、Qwen3-TTS、sherpa-onnx 等优秀开源模型之上，一并致谢这些社区与作者。'),
+            h('div', { style: { fontWeight: 600, marginBottom: 4 } }, t('settings.about.thanks')),
+            h('div', {}, t('settings.about.thanks-pet')),
+            h('div', { style: { marginTop: 4 } }, t('settings.about.thanks-voice')),
           ),
         ],
       })
@@ -4816,7 +4911,7 @@ window.__ModuleLoader__.load({
       const set = (k, v) => {
         setSt((prev) => ({ ...prev, [k]: v }))
         dirty.current = { ...(dirty.current || {}), [k]: v }
-        setStatus('保存中…')
+        setStatus(t('settings.tts.note-saving'))
         clearTimeout(timer.current)
         timer.current = setTimeout(async () => {
           const patch = dirty.current
@@ -4828,7 +4923,7 @@ window.__ModuleLoader__.load({
               body: JSON.stringify(patch),
             })
             if (!r.ok) throw new Error(String(r.status))
-            setStatus('已保存 ✓ 即时生效')
+            setStatus(t('settings.status.saved'))
             // 01:26 修复：保存成功后重拉 /config——旧版 CFG 只在页面启动时加载一次，
             // 导致气泡宽高/字号等要重启 DSH 才看得见（host 端其实早已落盘新值）。
             // 22:45 竞态修复：volatile 编辑 PUT 秒回（实测 +3ms）
@@ -4838,7 +4933,7 @@ window.__ModuleLoader__.load({
             clearTimeout(savedTimer.current)
             savedTimer.current = setTimeout(() => setStatus(''), 6000)
           } catch {
-            setStatus('保存失败（host 在跑吗）')
+            setStatus(t('settings.status.save-failed'))
           }
         }, 500)
       }
@@ -4848,19 +4943,19 @@ window.__ModuleLoader__.load({
           const r = await fetch(PREFIX + '/update-check', { cache: 'no-store' })
           setUpd(await r.json())
         } catch {
-          setUpd({ note: '检查失败（host 在跑吗）' })
+          setUpd({ note: t('settings.about.upd-check-failed') })
         }
       }
       // 设置页「立即查」（m00822）：走 host /balance?quiet=1 现拉，只更新这行数字——不弹气泡不念读（m00826 定案）。
       const pullBalance = async () => {
-        setStatus('查询余额…')
+        setStatus(t('settings.status.balance-checking'))
         try {
           const r = await fetch(PREFIX + '/balance?quiet=1', { cache: 'no-store' })
           const j = await r.json()
-          setSt((prev) => ({ ...prev, balanceText: j.text || '没拿到余额' }))
-          setStatus('余额已更新 ✓')
+          setSt((prev) => ({ ...prev, balanceText: j.text || t('settings.status.balance-none') }))
+          setStatus(t('settings.status.balance-updated'))
         } catch {
-          setStatus('余额查询失败（host 在跑吗）')
+          setStatus(t('settings.status.balance-failed'))
         }
         clearTimeout(savedTimer.current)
         savedTimer.current = setTimeout(() => setStatus(''), 6000)
@@ -4872,18 +4967,18 @@ window.__ModuleLoader__.load({
           const r = await fetch(PREFIX + '/persona', { cache: 'no-store' })
           if (!r.ok) throw new Error(String(r.status))
           const j = await r.json()
-          const t = String((j.system && j.system.text) || '')
+          const sysText = String((j.system && j.system.text) || '')
           setPi(j)
-          setPersonaDraft(t)
+          setPersonaDraft(sysText)
           setStatus(
-            t
-              ? '已读入系统人设 ' + t.length + ' 字到框里（没写盘，点保存才生效）✓'
-              : '系统人设是空的（' + ((j.system && j.system.file) || 'AGENT.md') + '）→ 框里也是空的，她按模型原样说话',
+            sysText
+              ? t('settings.persona.status-imported', { chars: sysText.length })
+              : t('settings.persona.status-empty-import', { file: (j.system && j.system.file) || 'AGENT.md' }),
           )
           clearTimeout(savedTimer.current)
           savedTimer.current = setTimeout(() => setStatus(''), 6000)
         } catch {
-          setStatus('读取失败（host 在跑吗）')
+          setStatus(t('settings.persona.status-read-failed'))
         }
       }
       // 保存桌宠人设＝POST /persona/save 写回 AGENT.md（host 先备份再原子写）。不走 PUT /settings。
@@ -4894,15 +4989,8 @@ window.__ModuleLoader__.load({
         const file = (pi && pi.system && pi.system.file) || '~/.dsh/AGENT.md'
         const cur = (pi && pi.system && pi.system.chars) || 0
         const warn = !text.trim()
-          ? '⚠️ 您的人设框现在是【空的】。\n\n' +
-            '点「确定」＝把空的这份写回系统人设文件：\n' +
-            '　' + file + '\n' +
-            '现在这份人设有 ' + cur + ' 字，保存后会被【清空】，所有会话里的她都变成裸模型（不再自称人设里的名字）。\n\n' +
-            '想反悔可以保存后用「↩ 恢复系统人设」按钮退回去。\n\n确认清空并继续吗？'
-          : '⚠️ 这个框编辑的是 DSH 的【全局人设文件】，不是桌宠单独的副本：\n' +
-            '　' + file + '\n\n' +
-            '点「确定」＝用框里这份覆盖系统人设（现在是 ' + cur + ' 字 → 存成 ' + text.trim().length + ' 字），' +
-            '所有会话的她都跟着变。\n保存前会自动备份，可用「↩ 恢复系统人设」退回。\n\n确认继续吗？'
+          ? t('settings.persona.confirm-empty', { file, cur })
+          : t('settings.persona.confirm-overwrite', { file, cur, len: text.trim().length })
         // 原生 confirm：Electron/浏览器都支持；万一宿主把它禁了（不是函数），退回两次点击确认，绝不静默保存。
         let ok
         try {
@@ -4913,7 +5001,7 @@ window.__ModuleLoader__.load({
         if (ok === null) {
           if (!confirmArm.current) {
             confirmArm.current = true
-            setStatus('⚠️ ' + (text.trim() ? '保存会覆盖系统人设（所有会话都跟着变）' : '保存会把系统人设【清空】') + ' — 再点一次确认')
+            setStatus(text.trim() ? t('settings.persona.arm-overwrite') : t('settings.persona.arm-empty'))
             clearTimeout(confirmTimer.current)
             confirmTimer.current = setTimeout(() => {
               confirmArm.current = false
@@ -4924,12 +5012,12 @@ window.__ModuleLoader__.load({
           confirmArm.current = false
         }
         if (ok === false) {
-          setStatus('已取消，系统人设没动 ✓')
+          setStatus(t('settings.persona.status-canceled'))
           clearTimeout(confirmTimer.current)
           confirmTimer.current = setTimeout(() => setStatus(''), 6000)
           return
         }
-        setStatus('保存人设中…')
+        setStatus(t('settings.persona.status-saving'))
         try {
           const r = await fetch(PREFIX + '/persona/save', {
             method: 'POST',
@@ -4937,12 +5025,12 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ text }),
           })
           if (!r.ok) throw new Error(String(r.status))
-          setStatus('已保存到系统人设 ✓')
+          setStatus(t('settings.persona.status-saved'))
           void loadPersona()
           clearTimeout(savedTimer.current)
           savedTimer.current = setTimeout(() => setStatus(''), 6000)
         } catch {
-          setStatus('保存人设失败（host 在跑吗）')
+          setStatus(t('settings.persona.status-save-failed'))
         }
       }
       // 恢复系统人设＝POST /persona/restore 把上次保存前的备份写回 AGENT.md。
@@ -4951,17 +5039,17 @@ window.__ModuleLoader__.load({
         const rf = (pi && pi.system && pi.system.file) || '~/.dsh/AGENT.md'
         let rok
         try {
-          rok = typeof window.confirm === 'function' ? window.confirm('⚠️ 恢复＝把备份那份人设写回系统人设文件：\n　' + rf + '\n\n现在文件里这份（' + ((pi && pi.system && pi.system.chars) || 0) + ' 字）会被覆盖掉。\n\n确认恢复吗？') : null
+          rok = typeof window.confirm === 'function' ? window.confirm(t('settings.persona.confirm-restore', { file: rf, chars: (pi && pi.system && pi.system.chars) || 0 })) : null
         } catch {
           rok = null
         }
         if (rok === false) {
-          setStatus('已取消，系统人设没动 ✓')
+          setStatus(t('settings.persona.status-canceled'))
           return
         }
         if (rok === null && !confirmArm.current) {
           confirmArm.current = true
-          setStatus('⚠️ 恢复会覆盖当前系统人设 — 再点一次确认')
+          setStatus(t('settings.persona.arm-restore'))
           clearTimeout(confirmTimer.current)
           confirmTimer.current = setTimeout(() => {
             confirmArm.current = false
@@ -4970,27 +5058,27 @@ window.__ModuleLoader__.load({
           return
         }
         confirmArm.current = false
-        setStatus('恢复中…')
+        setStatus(t('settings.persona.status-restoring'))
         try {
           const r = await fetch(PREFIX + '/persona/restore', { method: 'POST' })
           if (!r.ok) throw new Error(String(r.status))
-          setStatus('已恢复系统人设 ✓')
+          setStatus(t('settings.persona.status-restored'))
           void loadPersona()
           clearTimeout(savedTimer.current)
           savedTimer.current = setTimeout(() => setStatus(''), 6000)
         } catch {
-          setStatus('恢复失败（还没有备份？）')
+          setStatus(t('settings.persona.status-restore-failed'))
         }
       }
-      if (!st) return h('div', { style: { padding: 24, opacity: 0.6 } }, '加载设置中…')
+      if (!st) return h('div', { style: { padding: 24, opacity: 0.6 } }, t('settings.panel.loading'))
       // 书签式子页（仿壁纸引擎设置面板）：一级标签切换，一页只看一摊事。
       const TABS = [
-        ['appearance', '🎨 桌宠外观'],
-        ['desk', '🖥️ 桌面外观'],
-        ['voice', '🎤 声音'],
-        ['behavior', '🎈 行为引擎'],
-        ['more', '🔧 扩展功能'],
-        ['about', 'ℹ️ 关于'],
+        ['appearance', t('settings.tab.appearance')],
+        ['desk', t('settings.tab.desk')],
+        ['voice', t('settings.tab.voice')],
+        ['behavior', t('settings.tab.behavior')],
+        ['more', t('menu.level.more')],
+        ['about', t('settings.tab.about')],
       ]
       const CARDS = { appearance: AppearanceCard, desk: DeskCard, voice: VoiceCard, behavior: BehaviorCard, more: MoreCard, about: AboutCard }
       return h(
@@ -5002,8 +5090,8 @@ window.__ModuleLoader__.load({
           h(
             'div',
             {},
-            h('div', { style: { fontSize: 19, fontWeight: 700 } }, '🐋 语音桌宠'),
-            h('div', { style: { fontSize: 12.5, opacity: 0.55, marginTop: 4 } }, '改动自动保存；桌宠会自动重启生效。与「设置→插件→dsh-yache-pet」是同一份配置。'),
+            h('div', { style: { fontSize: 19, fontWeight: 700 } }, t('settings.panel.title')),
+            h('div', { style: { fontSize: 12.5, opacity: 0.55, marginTop: 4 } }, t('settings.panel.sub')),
           ),
           status ? h('div', { style: { fontSize: 12.5, color: status.indexOf('失败') >= 0 ? '#ef4444' : '#16a34a' } }, status) : null,
         ),
@@ -5091,7 +5179,7 @@ window.__ModuleLoader__.load({
                 lineHeight: 1,
               },
               onClick: closeSettings,
-              title: '关闭',
+              title: t('settings.more.interval-off'),
             },
             '✕',
           ),
@@ -5466,6 +5554,17 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'uiWorkspace', 'uiConversation'],
       apply(ctx) {
         _pickDir = () => ctx.uiWorkspace.pickDirectory()
+        // 官方语言跟随：模块级 loadI18n 早于 apply，可能已用回落值画过 → 官方值不同时重拉；
+        // subscribe 热切换——主人在 DSH 设置里改语言 → 字典热重载＋重推 /locale＋广播重画。
+        PLUGIN_CTX = ctx
+        try {
+          const loc = ctx.get && ctx.get('locale')
+          if (loc && loc.subscribe) {
+            const a = officialLang()
+            if (a && a !== LANG) void loadI18n(a)
+            loc.subscribe(() => { const b = officialLang(); if (b && b !== LANG) void loadI18n(b) })
+          }
+        } catch {}
         ctx.slots.inject('shell.overlay', () =>
           ctx.slots.register({ name: 'shell.overlay', id: 'yache-pet', order: 999 }, Pet),
         )
@@ -5508,7 +5607,7 @@ window.__ModuleLoader__.load({
         mountReveal(ctx)
         // 设置窗一级分区（和「壁纸引擎」同级）：label 用 thunk，语言切换跟着换。
         ctx.slots.inject('settings.section', () =>
-          ctx.slots.register({ name: 'settings.section', id: 'yache-pet', order: 480, label: () => '语音桌宠' }, SettingsSection),
+          ctx.slots.register({ name: 'settings.section', id: 'yache-pet', order: 480, label: () => t('settings.section.label') }, SettingsSection),
         )
       },
     }
